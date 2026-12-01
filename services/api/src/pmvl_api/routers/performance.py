@@ -35,23 +35,23 @@ def backtest(
     mode: DataMode = ModeDep,
 ) -> dict[str, Any]:
     """Latest run per strategy."""
-    latest = (
-        select(BacktestRun.strategy, func.max(BacktestRun.created_at).label("latest"))
-        .group_by(BacktestRun.strategy)
-        .subquery()
+    ranked = select(
+        BacktestRun.id,
+        func.row_number().over(
+            partition_by=BacktestRun.strategy,
+            order_by=(BacktestRun.created_at.desc(), BacktestRun.id.desc()),
+        ).label("position"),
     )
+    ranked = apply_provenance(ranked, BacktestRun.provenance, mode)
+    if strategy:
+        ranked = ranked.where(BacktestRun.strategy == strategy)
+    ranks = ranked.subquery()
     stmt = (
         select(BacktestRun)
-        .join(
-            latest,
-            (BacktestRun.strategy == latest.c.strategy)
-            & (BacktestRun.created_at == latest.c.latest),
-        )
+        .join(ranks, BacktestRun.id == ranks.c.id)
+        .where(ranks.c.position == 1)
         .order_by(BacktestRun.strategy)
     )
-    stmt = apply_provenance(stmt, BacktestRun.provenance, mode)
-    if strategy:
-        stmt = stmt.where(BacktestRun.strategy == strategy)
 
     runs = [
         {
@@ -155,23 +155,20 @@ def track_record(
     filter that could hide them. ``settled_only`` narrows to graded rows; it does not
     filter by outcome.
     """
-    stmt = select(RecommendationSnapshot).order_by(
-        RecommendationSnapshot.recommendation_created_at.desc(),
-        RecommendationSnapshot.rank,
+    stmt = apply_provenance(
+        select(RecommendationSnapshot), RecommendationSnapshot.provenance, mode
     )
-    stmt = apply_provenance(stmt, RecommendationSnapshot.provenance, mode)
     if horizon:
         stmt = stmt.where(RecommendationSnapshot.horizon == horizon)
     if settled_only:
         stmt = stmt.where(RecommendationSnapshot.final_result.is_not(None))
 
-    total = db.scalar(
-        apply_provenance(
-            select(func.count()).select_from(RecommendationSnapshot),
-            RecommendationSnapshot.provenance,
-            mode,
-        )
-    )
+    total = db.scalar(stmt.with_only_columns(func.count(RecommendationSnapshot.id)))
+    page = stmt.order_by(
+        RecommendationSnapshot.recommendation_created_at.desc(),
+        RecommendationSnapshot.rank,
+        RecommendationSnapshot.id,
+    ).offset(offset).limit(limit)
 
     rows = [
         {
@@ -204,7 +201,7 @@ def track_record(
             "settled_at": s.settled_at,
             "provenance": s.provenance,
         }
-        for s in db.scalars(stmt.offset(offset).limit(limit))
+        for s in db.scalars(page)
     ]
 
     settled = [r for r in rows if r["final_result"]]

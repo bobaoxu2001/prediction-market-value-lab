@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import zipfile
 from pathlib import Path
@@ -42,9 +41,6 @@ def main() -> None:
     digest = hashlib.sha256(OUTPUT.read_bytes()).hexdigest()
     print(f"wrote {OUTPUT} ({OUTPUT.stat().st_size} bytes)")
     print(f"sha256 {digest}")
-    encoded = base64.b64encode(OUTPUT.read_bytes()).decode("ascii")
-    for start in range(0, len(encoded), 768):
-        print(f"PMVL_BETA_{start:06d}={encoded[start:start+768]}")
 
 
 if __name__ == "__main__":

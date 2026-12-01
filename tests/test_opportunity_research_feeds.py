@@ -13,7 +13,7 @@ from pmvl_shared.timeutil import utcnow
 def _market(db, ticker, *, hours=6, status="open", provenance="live", **attrs):
     market = Market(
         platform="kalshi", platform_market_id=ticker, title=ticker, status=status,
-        expected_resolution_time=utcnow() + timedelta(hours=hours),
+        created_at=utcnow(), expected_resolution_time=utcnow() + timedelta(hours=hours),
         provenance=provenance, best_yes_bid=Decimal("0.49"), best_yes_ask=Decimal("0.51"),
         **attrs,
     )
