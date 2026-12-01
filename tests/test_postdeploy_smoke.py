@@ -120,6 +120,36 @@ class TestSnapshotSemantics:
         assert report.errors
 
 
+class TestWebCommit:
+    @pytest.mark.parametrize("html", [
+        "<div>API commit</div><div>abcdef123456</div>",
+        "<script>Web commit abcdef123456</script><p>API commit abcdef123456</p>",
+        "<p>Web commit</p><p>—</p><p>API commit abcdef123456</p>",
+    ])
+    def test_missing_web_sha_cannot_be_replaced_by_an_api_sha(self, monkeypatch, html):
+        import postdeploy_smoke
+
+        _stub(monkeypatch, {"/system": (200, html)})
+        assert postdeploy_smoke._web_commit("https://web") == ""
+
+    def test_mismatched_web_and_api_commits_are_read_independently(self, monkeypatch):
+        import postdeploy_smoke
+
+        html = "<p>API commit abcdef123456</p><p>Web commit 012345abcdef</p>"
+        _stub(monkeypatch, {"/system": (200, html)})
+        assert postdeploy_smoke._web_commit("https://web") == "012345abcdef"
+
+    def test_reads_the_rendered_metric_across_tags(self, monkeypatch):
+        import postdeploy_smoke
+
+        html = (
+            '<div><div class="metric-label">WEB COMMIT</div>'
+            '<div class="metric-value "><span>ABCDEF123456</span></div></div>'
+        )
+        _stub(monkeypatch, {"/system": (200, html)})
+        assert postdeploy_smoke._web_commit("https://web") == "abcdef123456"
+
+
 class TestCommitPolling:
     def test_it_fails_when_the_commit_never_arrives(self, monkeypatch) -> None:  # noqa: ANN001
         """A healthy OLD deployment answering while the new one silently failed to

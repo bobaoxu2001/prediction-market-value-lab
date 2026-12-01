@@ -228,6 +228,19 @@ class TestSystemRouteWording:
         clean_db.commit()
         return TestClient(app)
 
+    @pytest.mark.parametrize("data_mode", ["live", "demo", "all"])
+    def test_snapshot_preserves_requested_data_mode(self, client, monkeypatch, data_mode):
+        from pmvl_api.routers import system as system_router
+
+        monkeypatch.setattr(system_router, "SNAPSHOT_MODE", True)
+        response = client.get("/system", params={"mode": data_mode})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["data_mode"] == data_mode
+        assert ("demo_notice" in body) == (data_mode != "live")
+        assert body["data"]["deployment_mode"] == DeploymentMode.READ_ONLY_SNAPSHOT.value
+        assert body["data"]["runtime_mode"] == DeploymentMode.READ_ONLY_SNAPSHOT.value
+
     def test_update_frequencies_never_ship_without_their_notice(
         self, client, monkeypatch  # noqa: ANN001
     ) -> None:
