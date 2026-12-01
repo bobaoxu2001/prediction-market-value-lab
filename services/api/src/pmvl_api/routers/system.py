@@ -99,8 +99,10 @@ def system(db: Session = DbDep, mode: DataMode = ModeDep) -> dict[str, Any]:
     # object may have been constructed before it was set, so the router's own view
     # of snapshot mode wins. Both must agree or the cadence caveat goes missing on
     # exactly the deployment that needs it.
-    mode = DeploymentMode.READ_ONLY_SNAPSHOT if SNAPSHOT_MODE else settings.deployment_mode
-    pipeline = pipeline_status(db, mode)
+    deployment_mode = (
+        DeploymentMode.READ_ONLY_SNAPSHOT if SNAPSHOT_MODE else settings.deployment_mode
+    )
+    pipeline = pipeline_status(db, deployment_mode)
     timing = snapshot_timing(db)
     # Kept at the top level because clients read it, but it is the single most
     # recent observation in the database - not a capture time for the dataset.
@@ -110,8 +112,8 @@ def system(db: Session = DbDep, mode: DataMode = ModeDep) -> dict[str, Any]:
     return envelope(
         {
             "environment": settings.runtime_environment,
-            "runtime_mode": mode.value,
-            "deployment_mode": mode.value,
+            "runtime_mode": deployment_mode.value,
+            "deployment_mode": deployment_mode.value,
             "deployment": settings.deployment_metadata,
             "worker_status": settings.worker_status,
             "model_version": MODEL_VERSION,

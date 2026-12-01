@@ -143,19 +143,16 @@ smoke: ## Smoke-test the deployed API and web app
 smoke-api: ## Smoke-test the deployed API only
 	$(PY) scripts/smoke_test.py --api $(API_URL)
 
-deploy-api: snapshot-build ## Build the snapshot, deploy the API, verify it answers
-	$(MAKE) validate-snapshot
-	vercel deploy --prod --yes
-	@echo "waiting for the deployment to become reachable..."
-	@sleep 10
-	$(MAKE) smoke-api
+# Run with an authenticated Vercel CLI. Default to GitHub main, or set
+# DEPLOY_COMMIT to a full SHA to release that specific production revision.
+.PHONY: deploy-api deploy-web deploy
+deploy-api: ## Validate the committed snapshot, deploy the API from GitHub, and check it
+	$(PY) scripts/deploy_production.py api
 
-deploy-web: deploy-api ## Deploy the frontend, but only after the API passes
-	cd $(WEB) && vercel deploy --prod --yes
-	@sleep 10
-	$(MAKE) smoke
+deploy-web: ## Deploy the API, then the web app from the same verified GitHub commit
+	$(PY) scripts/deploy_production.py both
 
-deploy: deploy-web ## Full gated deploy: snapshot -> API -> smoke -> web -> smoke
+deploy: deploy-web ## Validate and deploy both production projects
 
 docker-up: ## Start Postgres + API + worker + web in Docker
 	docker compose up --build -d

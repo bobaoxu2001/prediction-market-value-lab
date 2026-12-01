@@ -19,12 +19,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -134,19 +136,39 @@ def _api_commit(base: str) -> tuple[str, dict[str, Any] | None]:
     return str(data.get("deployment", {}).get("commit_sha") or ""), data
 
 
-def _web_commit(base: str) -> str:
-    """The web app renders its own build commit on /system."""
-    import re
+class _PageText(HTMLParser):
+    """Collect displayed text, excluding scripts such as Next.js hydration data."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self.skip_text = False
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in ("script", "style"):
+            self.skip_text = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style"):
+            self.skip_text = False
+
+    def handle_data(self, data: str) -> None:
+        if not self.skip_text:
+            self.parts.append(data)
+
+
+def _web_commit(base: str) -> str:
+    """Read the explicitly labelled frontend build SHA from the system page."""
     status, body = _get(f"{base}/system")
     if status != 200:
         return ""
-    match = re.search(r"Web commit[^0-9a-f]{0,40}([0-9a-f]{12})", body)
-    if match:
-        return match.group(1)
-    # Fall back to any 12-hex token, then let the caller compare.
-    tokens = re.findall(r"\b([0-9a-f]{12})\b", body)
-    return tokens[0] if tokens else ""
+    page = _PageText()
+    page.feed(body)
+    page.close()
+    match = re.search(
+        r"\bweb\s+commit\s*:?\s+([0-9a-f]{12})\b", " ".join(page.parts), re.IGNORECASE,
+    )
+    return match.group(1).lower() if match else ""
 
 
 def wait_for_commit(api: str, web: str, expected: str, report: SmokeReport, *, minutes: int) -> bool:
