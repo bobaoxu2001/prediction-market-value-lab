@@ -39,6 +39,7 @@ MARKET_SCOPED_TABLES = (
     "trades",
     "price_snapshots",
     "market_rule_versions",
+    "source_observations",
 )
 
 RENDERABLE_MARKET_ID = 1
@@ -101,6 +102,7 @@ def _seed(path: Path) -> None:
             platform="kalshi",
             platform_market_id=platform_market_id,
         )
+        _insert(cur, "source_observations", market_id=market_id)
         # A rule version per ingested market, exactly as rule_history records it.
         # These rows are the largest in the schema, which is why forgetting them
         # dominated the artefact's growth.
@@ -112,6 +114,12 @@ def _seed(path: Path) -> None:
             raw_rules="x" * 2048,
             rule_hash=f"hash-{market_id}",
         )
+
+    # A replay inserted an older book after two simultaneous observations.
+    for book_id, observed_at in ((1, "2026-01-02"), (2, "2026-01-02"), (3, "2026-01-01")):
+        _insert(cur, "orderbook_snapshots", id=book_id, market_id=RENDERABLE_MARKET_ID,
+                observed_at=observed_at)
+        _insert(cur, "orderbook_levels", snapshot_id=book_id, side="yes")
 
     # Only the first market is renderable, so only it survives the market prune.
     _insert(cur, "model_predictions", market_id=RENDERABLE_MARKET_ID)
@@ -184,15 +192,31 @@ class TestPrunedMarketsLeaveNothingBehind:
         }
 
 
-class TestTheCascadeIsDeclaredForEveryMarketScopedTable:
-    def test_the_builder_deletes_from_each_one(self) -> None:
-        """A child table added later without a cascade reintroduces the leak
-        silently: the artefact just grows a little faster each release."""
-        source = BUILDER.read_text()
-        for table in MARKET_SCOPED_TABLES:
-            assert (
-                f"DELETE FROM {table} WHERE market_id NOT IN" in source
-            ), f"{table} is not cascaded to the surviving market set"
+def test_builder_keeps_latest_observed_book_and_its_levels(built_snapshot: Path) -> None:
+    with sqlite3.connect(built_snapshot) as con:
+        assert con.execute("SELECT id FROM orderbook_snapshots").fetchall() == [(2,)]
+        assert con.execute("SELECT snapshot_id FROM orderbook_levels").fetchall() == [(2,)]
+
+
+def test_committed_markets_keep_their_observations_after_rebuild(tmp_path: Path) -> None:
+    """Exercise the release builder against the distributed, read-only dataset."""
+    import gzip
+    import shutil
+
+    source = tmp_path / "published.db"
+    with gzip.open(ROOT / "data/pmvl-snapshot.db.gz", "rb") as packed, source.open("wb") as out:
+        shutil.copyfileobj(packed, out)
+    target = tmp_path / "candidate.db"
+    subprocess.run(
+        [sys.executable, str(BUILDER), "--source", str(source), "--target", str(target)],
+        check=True,
+    )
+    with sqlite3.connect(target) as con:
+        assert con.execute("PRAGMA foreign_key_check(source_observations)").fetchall() == []
+
+
+def test_snapshot_keeps_observations_for_surviving_markets(built_snapshot: Path) -> None:
+    assert _market_ids(built_snapshot, "source_observations") == {RENDERABLE_MARKET_ID}
 
 
 # --------------------------------------------------------------------------
@@ -378,6 +402,12 @@ def _seed_settled_predictions(path: Path) -> None:
                 platform_market_id=f"s-{market_id}",
             )
 
+    # A later scoring run superseded the forecast that the recommendation used.
+    _insert(
+        cur, "model_predictions", id=SETTLED_WITH_RECOMMENDED_PREDICTION_ID * 10 + 1,
+        market_id=SETTLED_WITH_RECOMMENDED_PREDICTION_ID,
+    )
+
     # Only one of them is the subject of a published recommendation.
     _insert(
         cur,
@@ -431,9 +461,12 @@ class TestStalePredictionsOnSettledMarkets:
         case study and track record describing a settled call with no estimate
         behind it.
         """
-        assert SETTLED_WITH_RECOMMENDED_PREDICTION_ID in _market_ids(
-            settled_prediction_snapshot, "model_predictions"
-        )
+        with sqlite3.connect(settled_prediction_snapshot) as con:
+            predictions = con.execute(
+                "SELECT id FROM model_predictions WHERE market_id = ?",
+                (SETTLED_WITH_RECOMMENDED_PREDICTION_ID,),
+            ).fetchall()
+        assert predictions == [(SETTLED_WITH_RECOMMENDED_PREDICTION_ID * 10,)]
 
     def test_an_open_market_keeps_its_prediction(
         self, settled_prediction_snapshot: Path

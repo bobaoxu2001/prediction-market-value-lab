@@ -149,11 +149,10 @@ class RunRecord:
 
     @property
     def is_partial(self) -> bool:
-        """Some sources failed, some succeeded, and output was still produced."""
-        if not self.provider_stats:
-            return False
-        failed = self.failed_providers
-        return bool(failed) and len(failed) < len(self.provider_stats)
+        """A source failed but at least one source succeeded or produced records."""
+        return bool(self.failed_providers) and any(
+            stat.healthy or stat.records > 0 for stat in self.provider_stats.values()
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {

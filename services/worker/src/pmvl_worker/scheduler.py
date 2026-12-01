@@ -23,7 +23,6 @@ import signal
 from typing import Any, Callable
 
 from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from pmvl_shared.cadence import CADENCE_BY_JOB
@@ -115,13 +114,12 @@ def build_scheduler() -> BlockingScheduler:
         name="settlement sync + grading",
     )
 
-    # The immutable daily record, at a configurable wall-clock time.
+    # Let the scheduler build each cron trigger in its configured UTC timezone.
     scheduler.add_job(
         _guard(jobs.job_snapshot),
-        CronTrigger(
-            hour=settings.daily_snapshot_hour_utc,
-            minute=settings.daily_snapshot_minute_utc,
-        ),
+        trigger="cron",
+        hour=settings.daily_snapshot_hour_utc,
+        minute=settings.daily_snapshot_minute_utc,
         id="snapshot",
         name="daily recommendation snapshot",
     )
@@ -129,10 +127,9 @@ def build_scheduler() -> BlockingScheduler:
     # Backtest after the snapshot, so the day's record is included.
     scheduler.add_job(
         _guard(jobs.job_backtest),
-        CronTrigger(
-            hour=(settings.daily_snapshot_hour_utc + 1) % 24,
-            minute=settings.daily_snapshot_minute_utc,
-        ),
+        trigger="cron",
+        hour=(settings.daily_snapshot_hour_utc + 1) % 24,
+        minute=settings.daily_snapshot_minute_utc,
         id="backtest",
         name="walk-forward backtest",
     )
@@ -144,17 +141,18 @@ def build_scheduler() -> BlockingScheduler:
     # fitting is then visible rather than needing to be remembered.
     scheduler.add_job(
         _guard(jobs.job_calibrate),
-        CronTrigger(
-            hour=(settings.daily_snapshot_hour_utc + 2) % 24,
-            minute=settings.daily_snapshot_minute_utc,
-        ),
+        trigger="cron",
+        hour=(settings.daily_snapshot_hour_utc + 2) % 24,
+        minute=settings.daily_snapshot_minute_utc,
         id="calibrate",
         name="calibration fit",
     )
 
     scheduler.add_job(
         _guard(lambda: jobs.job_prune(keep_days=30)),
-        CronTrigger(hour=4, minute=30),
+        trigger="cron",
+        hour=4,
+        minute=30,
         id="prune",
         name="orderbook retention",
     )
@@ -223,14 +221,18 @@ def build_scheduler() -> BlockingScheduler:
 
     scheduler.add_job(
         _guard(jobs.job_collection_health),
-        CronTrigger(hour=23, minute=50),
+        trigger="cron",
+        hour=23,
+        minute=50,
         id="collection_health",
         name="collection-health snapshot",
     )
 
     scheduler.add_job(
         _guard(jobs.job_map_settlement_stations),
-        CronTrigger(hour=5, minute=0),
+        trigger="cron",
+        hour=5,
+        minute=0,
         id="map_stations",
         name="settlement-station mapping",
     )

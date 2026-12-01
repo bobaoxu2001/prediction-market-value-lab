@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -16,7 +15,7 @@ from pmvl_shared.enums import (
     availability_for,
 )
 from pmvl_shared.money import ZERO
-from pmvl_shared.timeutil import HORIZON_DELTAS, horizons_for, utcnow
+from pmvl_shared.timeutil import horizon_bounds, horizons_for, utcnow
 
 from pmvl_markets.db_models import (
     EvidenceItem,
@@ -36,17 +35,6 @@ from ..quotes import bulk_coherent_quotes, coherent_quote
 
 #: Candidate window when ordering by a quote-derived value.
 QUOTE_SORT_WINDOW = 400
-
-#: A horizon filter selects markets whose TIGHTEST bucket is the requested one
-#: (a 24h market is also within 7d, but ?horizon=7d has always meant "resolves
-#: after 24h and within 7d"). The lower bound per bucket mirrors
-#: ``horizon_for``'s bucketing exactly, so the SQL filter and the displayed
-#: horizon label can never disagree.
-_HORIZON_LOWER_BOUNDS: dict[str, timedelta] = {
-    "24h": timedelta(0),
-    "7d": HORIZON_DELTAS["24h"],
-    "30d": HORIZON_DELTAS["7d"],
-}
 
 router = APIRouter(prefix="/markets", tags=["markets"])
 
@@ -185,10 +173,10 @@ def _apply_market_filters(  # noqa: ANN001, ANN201
     if status:
         stmt = stmt.where(Market.status == status)
     if horizon:
-        now = utcnow()
+        start, end = horizon_bounds(horizon, now=utcnow())
         stmt = stmt.where(
-            Market.expected_resolution_time > now + _HORIZON_LOWER_BOUNDS[horizon],
-            Market.expected_resolution_time <= now + HORIZON_DELTAS[horizon],
+            Market.expected_resolution_time > start,
+            Market.expected_resolution_time <= end,
         )
     if min_volume is not None:
         stmt = stmt.where(Market.volume_24h >= min_volume)

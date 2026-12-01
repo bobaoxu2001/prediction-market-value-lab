@@ -227,7 +227,37 @@ interface GammaMarket {
   conditionId?: string;
   orderPriceMinTickSize?: number | string;
   endDate?: string;
+  feesEnabled?: boolean;
+  feeSchedule?: { rate?: number | string; exponent?: number | string };
   fee?: number | string;
+}
+
+export class UnverifiedPolymarketFee extends Error {
+  constructor() {
+    super("Polymarket’s taker fee could not be verified for this market. Entry cost is unavailable.");
+  }
+}
+
+function polymarketFeeRate(market: GammaMarket): Dec {
+  if (market.feesEnabled === false) return dec("0");
+
+  const rate = market.feeSchedule?.rate ?? market.fee;
+  if (typeof rate !== "string" && typeof rate !== "number") {
+    throw new UnverifiedPolymarketFee();
+  }
+  if (typeof rate === "string" && !/^\d*\.?\d+$/.test(rate.trim())) {
+    throw new UnverifiedPolymarketFee();
+  }
+  const numericRate = Number(rate);
+  if (!Number.isFinite(numericRate) || numericRate < 0 || numericRate > 1) {
+    throw new UnverifiedPolymarketFee();
+  }
+  // The cost model implements the linear price * (1 - price) schedule.
+  const exponent = market.feeSchedule?.exponent;
+  if (numericRate > 0 && exponent != null && Number(exponent) !== 1) {
+    throw new UnverifiedPolymarketFee();
+  }
+  return dec(rate);
 }
 
 export async function resolvePolymarket(
@@ -256,7 +286,7 @@ export async function resolvePolymarket(
     title: market.question ?? slug,
     terms: {
       venue: "polymarket",
-      feeRate: dec(String(market.fee ?? "0")),
+      feeRate: polymarketFeeRate(market),
       feeType: "",
       tickSize: dec(String(market.orderPriceMinTickSize ?? "0.001")),
       // Published minimum. Amortising the bridge cost below it produces a real

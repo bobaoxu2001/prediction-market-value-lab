@@ -65,6 +65,8 @@ services:
         NEXT_PUBLIC_API_BASE: http://localhost:8000
     environment:
       NODE_ENV: production
+      # Server-rendered pages reach the API over the Compose network.
+      API_INTERNAL_BASE: http://api:8000
     depends_on:
       - api
     ports:

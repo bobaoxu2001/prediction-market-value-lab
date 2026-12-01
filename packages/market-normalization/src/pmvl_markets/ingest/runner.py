@@ -561,16 +561,18 @@ async def run_ingest(
         all_events: list[Any] = []
 
         for provider, result in zip(providers, results):
+            platform = provider.platform.value
+            report.provider_stats[platform] = provider.stats
             if isinstance(result, Exception):
-                report.errors.append(f"{provider.platform.value}: {result}")
+                report.by_platform[platform] = 0
+                report.errors.append(f"{platform}: {result}")
                 continue
             markets, books, events, errors = result
             all_markets.extend(markets)
             all_books.update(books)
             all_events.extend(events)
             report.errors.extend(errors)
-            report.by_platform[provider.platform.value] = len(markets)
-            report.provider_stats[provider.platform.value] = provider.stats
+            report.by_platform[platform] = len(markets)
 
         report.markets_fetched = len(all_markets)
         report.events_written = upsert_events(session, all_events)

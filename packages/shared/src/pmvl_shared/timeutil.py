@@ -79,6 +79,13 @@ def iso(value: datetime | None) -> str | None:
     return v.isoformat().replace("+00:00", "Z") if v else None
 
 
+def horizon_bounds(horizon: Horizon, *, now: datetime) -> tuple[datetime, datetime]:
+    """Exclusive start and inclusive end of a market's tightest resolution bucket."""
+    index = HORIZONS.index(horizon)
+    start = now + HORIZON_DELTAS[HORIZONS[index - 1]] if index else now
+    return start, now + HORIZON_DELTAS[horizon]
+
+
 def horizon_for(
     resolution_time: datetime | None, *, now: datetime | None = None
 ) -> Horizon | None:

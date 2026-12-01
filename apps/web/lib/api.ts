@@ -310,8 +310,8 @@ export interface Divergence {
   category: string;
   market_implied_probability: string;
   model_probability: string;
-  model_low: string;
-  model_high: string;
+  model_low: string | null;
+  model_high: string | null;
   divergence: string;
   abs_divergence: string;
   direction: string;
@@ -465,7 +465,8 @@ export async function apiGet<T>(
   init?: RequestInit,
 ): Promise<Envelope<T> | null> {
   try {
-    const res = await fetch(`${API_BASE}${path}`, {
+    const base = typeof window === "undefined" ? process.env.API_INTERNAL_BASE || API_BASE : API_BASE;
+    const res = await fetch(`${base}${path}`, {
       // Opportunity and arbitrage data is time-sensitive; never serve it from cache.
       cache: "no-store",
       ...init,

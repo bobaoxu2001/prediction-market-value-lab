@@ -110,6 +110,7 @@ MARKET_SCOPED_TABLES: tuple[str, ...] = (
     "model_predictions",
     "orderbook_snapshots",
     "evidence_items",
+    "source_observations",
 )
 
 #: Markets whose presence is not negotiable, at any budget.

@@ -6,11 +6,11 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.orm import Session
 
 from pmvl_shared.enums import MarketStatus, RecommendationState, Side
-from pmvl_shared.timeutil import HORIZONS, ensure_utc, horizons_for, utcnow
+from pmvl_shared.timeutil import HORIZONS, Horizon, horizon_bounds, horizons_for, utcnow
 
 from pmvl_markets.db_models import Market, ModelPrediction, Recommendation
 
@@ -310,6 +310,37 @@ def funnel(
     )
 
 
+def _current_market_predictions(mode: DataMode, horizon: Horizon) -> Select:
+    """Join each open market to its latest prediction visible in this data mode."""
+    now = utcnow()
+    start, end = horizon_bounds(horizon, now=now)
+    # Choose the current row before checking its independence. A newer model can
+    # withdraw its estimate, including in two writes with the same timestamp.
+    latest_id = (
+        apply_provenance(
+            select(ModelPrediction.id).where(ModelPrediction.market_id == Market.id),
+            ModelPrediction.provenance,
+            mode,
+        )
+        .order_by(ModelPrediction.created_at.desc(), ModelPrediction.id.desc())
+        .limit(1)
+        .correlate(Market)
+        .scalar_subquery()
+    )
+    stmt = (
+        select(Market, ModelPrediction)
+        .select_from(Market)
+        .join(ModelPrediction, ModelPrediction.id == latest_id)
+        .where(
+            Market.status == MarketStatus.OPEN.value,
+            Market.expected_resolution_time > start,
+            Market.expected_resolution_time <= end,
+            or_(Market.event_occurrence_time.is_(None), Market.event_occurrence_time > now),
+        )
+    )
+    return apply_provenance(stmt, Market.provenance, mode)
+
+
 @router.get("/watchlist")
 def watchlist(
     horizon: str = Query("24h", pattern="^(24h|7d|30d)$"),
@@ -325,28 +356,13 @@ def watchlist(
     coverage gap is visible, but they are never presented as opportunities.
     """
     stmt = (
-        select(ModelPrediction)
+        _current_market_predictions(mode, horizon)
         .where(ModelPrediction.has_independent_prior.is_(False))
-        .order_by(ModelPrediction.created_at.desc())
-        .limit(limit * 4)
+        .order_by(ModelPrediction.created_at.desc(), ModelPrediction.id.desc())
+        .limit(limit)
     )
-    stmt = apply_provenance(stmt, ModelPrediction.provenance, mode)
-    predictions = list(db.scalars(stmt))
-
-    market_ids = {p.market_id for p in predictions}
-    markets = {
-        m.id: m for m in db.scalars(select(Market).where(Market.id.in_(market_ids)))
-    } if market_ids else {}
-
-    seen: set[int] = set()
     rows = []
-    for prediction in predictions:
-        if prediction.market_id in seen:
-            continue
-        market = markets.get(prediction.market_id)
-        if market is None:
-            continue
-        seen.add(prediction.market_id)
+    for market, prediction in db.execute(stmt):
         rows.append(
             {
                 "market_id": market.id,
@@ -365,8 +381,6 @@ def watchlist(
                 "reason": "no independent prior - fair value is the market's own price",
             }
         )
-        if len(rows) >= limit:
-            break
 
     return envelope(
         rows, mode,
@@ -412,91 +426,23 @@ def disagreements(
     which one is wrong. A large divergence usually means the model is missing
     something the market knows.
     """
-    now = utcnow()
-
-    # Take the LATEST prediction per market first, then filter.
-    #
-    # Filtering on has_independent_prior before deduping is subtly wrong: when the
-    # newest prediction is excluded (a model correctly declined this run), the loop
-    # falls through to an older row and reports a superseded estimate as current.
-    # That kept showing a retracted 0.975 on a market whose current estimate was
-    # 0.405, long after the model that produced it had been fixed.
-    latest = (
-        select(
-            ModelPrediction.market_id,
-            func.max(ModelPrediction.created_at).label("latest_at"),
-        )
-        .group_by(ModelPrediction.market_id)
-        .subquery()
+    stmt = _current_market_predictions(mode, horizon).where(
+        ModelPrediction.has_independent_prior.is_(True),
+        # Historical predictions may have an independence flag without a saved
+        # independent probability. The blended estimate cannot stand in for it.
+        ModelPrediction.independent_probability.is_not(None),
+        ModelPrediction.market_implied_probability.is_not(None),
+        Market.best_yes_bid.is_not(None),
+        Market.best_yes_ask.is_not(None),
     )
-    predictions = list(
-        db.scalars(
-            apply_provenance(
-                select(ModelPrediction)
-                .join(
-                    latest,
-                    (ModelPrediction.market_id == latest.c.market_id)
-                    & (ModelPrediction.created_at == latest.c.latest_at),
-                )
-                .where(ModelPrediction.has_independent_prior.is_(True))
-                .order_by(ModelPrediction.created_at.desc())
-                .limit(3000),
-                ModelPrediction.provenance,
-                mode,
-            )
-        )
-    )
-    # Timestamp ties: the max(created_at) join returns every row sharing the
-    # latest instant. The highest id is the later write; pick it
-    # deterministically so the same database always reports the same row.
-    best_by_market: dict[int, Any] = {}
-    for prediction in predictions:
-        current = best_by_market.get(prediction.market_id)
-        if current is None or (prediction.created_at, prediction.id) > (
-            current.created_at,
-            current.id,
-        ):
-            best_by_market[prediction.market_id] = prediction
-    predictions = list(best_by_market.values())
-
-    market_ids = {p.market_id for p in predictions}
-    markets = {
-        m.id: m for m in db.scalars(select(Market).where(Market.id.in_(market_ids)))
-    } if market_ids else {}
-
-    seen: set[int] = set()
-    rows: list[dict[str, Any]] = []
-    for prediction in predictions:
-        if prediction.market_id in seen:
-            continue
-        market = markets.get(prediction.market_id)
-        if market is None or market.status != MarketStatus.OPEN.value:
-            continue
-        # An event that has already happened is not a disagreement - the market knows
-        # the outcome and the model is still estimating. Those rows dominated the list
-        # with 99c-vs-4c "divergences" that are entirely the model's error.
-        occurrence = ensure_utc(market.event_occurrence_time)
-        if occurrence is not None and occurrence <= now:
+    rows = []
+    for market, prediction in db.execute(stmt):
+        # A crossed or wide book does not establish a meaningful market midpoint.
+        spread = market.best_yes_ask - market.best_yes_bid
+        if spread < 0 or spread > max_spread:
             continue
         implied = prediction.market_implied_probability
-        if implied is None:
-            continue
-
-        # A price only counts as the market's opinion if the book is two-sided and
-        # reasonably tight. Kalshi's thinner hourly index buckets quote 1c against
-        # 41c, and one had no bid at all - taking the lone ask as "the market says
-        # 51%" produced the largest apparent divergences in the entire list, none of
-        # which were disagreements about the world.
-        if market.best_yes_bid is None or market.best_yes_ask is None:
-            continue
-        spread = market.best_yes_ask - market.best_yes_bid
-        if spread > max_spread:
-            continue
-        if horizons_for(market.expected_resolution_time, now=now)[:1] != (horizon,):
-            continue
-        seen.add(prediction.market_id)
-
-        divergence = prediction.fair_probability_mean - implied
+        divergence = prediction.independent_probability - implied
         if abs(divergence) < min_divergence:
             continue
 
@@ -509,16 +455,16 @@ def disagreements(
                 "subtitle": market.subtitle,
                 "category": market.category,
                 "market_implied_probability": implied,
-                "model_probability": prediction.fair_probability_mean,
-                "model_low": prediction.fair_probability_low,
-                "model_high": prediction.fair_probability_high,
+                "model_probability": prediction.independent_probability,
+                "model_low": prediction.independent_probability_low,
+                "model_high": prediction.independent_probability_high,
                 "divergence": divergence,
                 "abs_divergence": abs(divergence),
                 "direction": "model_higher" if divergence > 0 else "model_lower",
                 "model_confidence": prediction.model_confidence,
                 "best_yes_ask": market.best_yes_ask,
                 "best_no_ask": market.best_no_ask,
-                "spread": market.spread,
+                "spread": spread,
                 "liquidity_usd": market.orderbook_depth_usd,
                 "volume_24h": market.volume_24h,
                 "expected_resolution_time": market.expected_resolution_time,
@@ -527,7 +473,7 @@ def disagreements(
             }
         )
 
-    rows.sort(key=lambda r: r["abs_divergence"], reverse=True)
+    rows.sort(key=lambda r: (-r["abs_divergence"], r["market_id"]))
     rows = rows[:limit]
 
     return envelope(
@@ -537,8 +483,8 @@ def disagreements(
         is_recommendation_list=False,
         explanation=(
             "These are NOT recommendations. Each row has an independent model estimate "
-            "that differs from the market price, but none cleared the conservative net "
-            "EV gate after fees, slippage and capital cost. A large divergence more "
+            "that differs from the market price, and is ranked by the absolute difference. "
+            "The ranking does not evaluate execution costs. A large divergence more "
             "often means the model is missing information than that the market is wrong."
         ),
     )
