@@ -346,6 +346,45 @@ class TestIngestFailureIsolation:
         assert run["provider_stats"]["kalshi"]["records"] == 1300
         assert run["provider_stats"]["kalshi"]["healthy"] is True
 
+    async def test_failed_and_empty_venue_stop_ingest(self, clean_db, monkeypatch) -> None:
+        from pmvl_worker import jobs
+
+        from pmvl_markets.db_models import JobRun
+        from pmvl_markets.ingest import runner
+        from pmvl_shared.enums import Platform
+
+        async def fetch(provider, **kwargs):
+            if provider.platform == Platform.POLYMARKET:
+                raise RuntimeError("provider unavailable")
+            return [], {}, [], []
+
+        monkeypatch.setattr(runner, "fetch_platform", fetch)
+        with pytest.raises(RuntimeError, match="no provider produced usable output"):
+            await jobs.job_ingest(market_limit=10)
+
+        row = clean_db.query(JobRun).filter_by(job_name="ingest").one()
+        assert row.status == JobStatus.FAILED.value
+        assert row.records_written == 0
+        assert row.details["by_platform"] == {"kalshi": 0, "polymarket": 0}
+        stats = row.details["run"]["provider_stats"]
+        assert stats["kalshi"]["error"] == "returned no markets"
+        assert "provider unavailable" in stats["polymarket"]["error"]
+
+    async def test_secondary_errors_at_both_venues_preserve_partial_output(
+        self, clean_db, monkeypatch
+    ) -> None:
+        from pmvl_markets.db_models import JobRun
+
+        await self._run_ingest(monkeypatch, self._report(
+            by_platform={"kalshi": 900, "polymarket": 400},
+            errors=["kalshi events: timeout", "polymarket orderbooks: matched kalshi leg unavailable"],
+        ))
+
+        row = clean_db.query(JobRun).filter_by(job_name="ingest").one()
+        assert row.status == JobStatus.PARTIAL_SUCCESS.value
+        assert row.records_written == 1300
+        assert row.details["run"]["failed_providers"] == ["kalshi", "polymarket"]
+
     async def test_a_silently_empty_venue_is_still_a_failure(
         self, clean_db, monkeypatch  # noqa: ANN001
     ) -> None:

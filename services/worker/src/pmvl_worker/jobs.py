@@ -270,6 +270,11 @@ def job_run(
     error = ""
     try:
         yield details
+        if record.failed_providers and not record.is_partial:
+            raise RuntimeError(
+                f"{job_name}: no provider produced usable output "
+                f"({', '.join(record.failed_providers)})"
+            )
     except Exception as exc:  # noqa: BLE001 - the failure must be recorded, then re-raised
         status = JobStatus.FAILED
         error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-1500:]}"
@@ -356,11 +361,8 @@ async def job_ingest(*, market_limit: int | None = None, orderbook_limit: int | 
         for platform, written in (report.by_platform or {}).items():
             record.provider(platform).records = written
         for message in report.errors:
-            platform = next(
-                (p for p in (report.by_platform or {}) if p.lower() in message.lower()),
-                None,
-            )
-            if platform:
+            platform = message.partition(" ")[0].rstrip(":").lower()
+            if platform in report.by_platform:
                 record.fail_provider(platform, message)
             else:
                 record.warn(message[:300])

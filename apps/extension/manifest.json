@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PMVL — true entry cost",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Shows what a Kalshi or Polymarket order actually costs per contract, and which size costs least.",
   "icons": {
     "16": "icons/icon16.png",

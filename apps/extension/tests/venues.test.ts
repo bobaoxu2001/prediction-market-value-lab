@@ -11,12 +11,14 @@ import { describe, expect, it } from "vitest";
 
 import kalshiMarket from "../fixtures/kalshi-market.json";
 import kalshiOrderbook from "../fixtures/kalshi-orderbook.json";
+import recordedMarkets from "../../../tests/fixtures/polymarket_markets.json";
 import polymarketMarket from "../fixtures/polymarket-market.json";
 import polymarketBookFixture from "../fixtures/polymarket-book.json";
 
-import { cheapestPlaceable, costLadder } from "../src/cost";
+import { cheapestPlaceable, costAtSize, costLadder } from "../src/cost";
 import { dec, gt, lt, toNumber, toString, ZERO } from "../src/decimal";
 import {
+  UnverifiedPolymarketFee,
   identify,
   kalshiBook,
   kalshiCandidates,
@@ -288,6 +290,40 @@ describe("polymarket", () => {
     expect(contract!.venue).toBe("polymarket");
     // clobTokenIds arrives as a JSON-encoded string, YES first.
     expect(contract!.ids.yes).toMatch(/^\d{20,}$/);
+  });
+
+  it("charges the fee from a recorded fee-enabled Gamma market", async () => {
+    const market = recordedMarkets.find((row) => row.feeSchedule?.rate === 0.05)!;
+    const contract = await resolvePolymarket(market.slug, async () => [market]);
+    const row = costAtSize(
+      [{ price: dec("0.50"), size: dec("100") }],
+      dec("10"),
+      contract!.terms,
+    );
+    // 5% * $0.50 * (1 - $0.50) per contract.
+    expect(toNumber(row!.platformFee)).toBe(0.0125);
+  });
+
+  it.each([
+    { fields: { feesEnabled: false, feeSchedule: { rate: 0.05 }, fee: "0.04" }, expected: "0" },
+    { fields: { feesEnabled: true, feeSchedule: { rate: "0.05" }, fee: "0.04" }, expected: "0.05" },
+    { fields: { feeSchedule: { rate: 0 }, fee: "0.04" }, expected: "0" },
+    { fields: { fee: "0.04" }, expected: "0.04" },
+  ])("uses the applicable published rate for $fields", async ({ fields, expected }) => {
+    const market = { clobTokenIds: '["yes", "no"]', ...fields };
+    const contract = await resolvePolymarket("market", async () => [market]);
+    expect(toString(contract!.terms.feeRate)).toBe(expected);
+  });
+
+  it.each([
+    {},
+    { feesEnabled: true },
+    { feeSchedule: { rate: "invalid" } },
+    { feeSchedule: { rate: -0.05 } },
+    { feeSchedule: { rate: 0.05, exponent: 2 } },
+  ])("withholds the cost when the fee terms cannot be used: %o", async (fields) => {
+    const market = { clobTokenIds: '["yes", "no"]', ...fields };
+    await expect(resolvePolymarket("market", async () => [market])).rejects.toThrow(UnverifiedPolymarketFee);
   });
 
   it("reads depth, and the venue terms the book reports with it", async () => {

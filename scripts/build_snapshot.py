@@ -99,33 +99,40 @@ def main(argv: list[str] | None = None) -> int:
     cur = con.cursor()
     cur.execute("PRAGMA journal_mode=DELETE")
 
+    from pmvl_shared.snapshot_retention import cascade_to_surviving_markets
+
     # Raw provider payloads: large, and no endpoint reads them.
     cur.execute("UPDATE markets SET raw_payload = NULL")
     cur.execute("UPDATE events SET raw_payload = NULL")
     cur.execute("UPDATE orderbook_snapshots SET raw_payload = NULL")
     cur.execute("UPDATE settlements SET raw_payload = NULL")
 
-    # Only the latest orderbook per market is rendered.
-    cur.execute(
-        """
-        DELETE FROM orderbook_levels WHERE snapshot_id NOT IN (
-            SELECT MAX(id) FROM orderbook_snapshots GROUP BY market_id
-        )
-        """
-    )
+    # Replayed observations may arrive out of order. Keep the book with the
+    # latest observation time, using its id only to break timestamp ties.
     cur.execute(
         """
         DELETE FROM orderbook_snapshots WHERE id NOT IN (
-            SELECT MAX(id) FROM orderbook_snapshots GROUP BY market_id
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY market_id ORDER BY observed_at DESC, id DESC
+                ) AS position FROM orderbook_snapshots
+            ) WHERE position = 1
         )
         """
     )
 
-    # Only the newest prediction per market is displayed.
+    # The newest prediction serves the market page. Earlier predictions that
+    # backed a recommendation are part of its audit trail.
     cur.execute(
         """
         DELETE FROM model_predictions WHERE id NOT IN (
-            SELECT MAX(id) FROM model_predictions GROUP BY market_id
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY market_id ORDER BY created_at DESC, id DESC
+                ) AS position FROM model_predictions
+            ) WHERE position = 1
+            UNION
+            SELECT prediction_id FROM recommendations WHERE prediction_id IS NOT NULL
         )
         """
     )
@@ -193,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             SELECT market_id FROM orderbook_snapshots
             UNION SELECT market_id FROM model_predictions
             UNION SELECT market_id FROM recommendations
+            UNION SELECT market_id FROM recommendation_snapshots WHERE market_id IS NOT NULL
             UNION SELECT market_id FROM settlements WHERE market_id IS NOT NULL
             UNION SELECT id FROM markets
                 WHERE status = 'open'
@@ -202,20 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         """
     )
-    cur.execute("DELETE FROM outcomes WHERE market_id NOT IN (SELECT id FROM markets)")
-    cur.execute("DELETE FROM market_rules WHERE market_id NOT IN (SELECT id FROM markets)")
-    cur.execute("DELETE FROM trades WHERE market_id NOT IN (SELECT id FROM markets)")
-    cur.execute("DELETE FROM price_snapshots WHERE market_id NOT IN (SELECT id FROM markets)")
-    # Rule versions are recorded for the ENTIRE ingested universe - one row per
-    # market ever seen - while the prune above keeps roughly a quarter of it. This
-    # cascade was missing, so every run left another ~6,000 rule versions pointing
-    # at markets that are not in the artefact. They are the widest rows in the
-    # schema and nothing can read them: no endpoint can query a market the
-    # snapshot does not contain. By 2026-07-31 they were 9.75 MB of a 10.15 MB
-    # table, and the artefact crossed the size ceiling and stopped validating.
-    cur.execute(
-        "DELETE FROM market_rule_versions WHERE market_id NOT IN (SELECT id FROM markets)"
-    )
+    cascade_to_surviving_markets(con)
 
     con.commit()
     cur.execute("VACUUM")

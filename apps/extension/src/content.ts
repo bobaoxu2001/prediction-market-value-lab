@@ -36,6 +36,7 @@ import {
   type Contract,
   type LiveBook,
   type Side,
+  UnverifiedPolymarketFee,
   identify,
   loadBook,
   termsFromBook,
@@ -181,7 +182,13 @@ async function reload(): Promise<void> {
       fetchJson,
       orderPanelText(),
     );
-  } catch {
+  } catch (error) {
+    if (!latest.isCurrent(generation)) return;
+    if (error instanceof UnverifiedPolymarketFee) {
+      loaded = null;
+      panel().innerHTML = messageHtml(error.message);
+      return;
+    }
     contract = null;
   }
   if (!latest.isCurrent(generation)) return; // a newer reload owns the panel now

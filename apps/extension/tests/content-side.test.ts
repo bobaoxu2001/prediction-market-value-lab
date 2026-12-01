@@ -96,6 +96,23 @@ describe("detectSide fails closed", () => {
   });
 });
 
+it("explains why an identified market with unknown fees has no cost", async () => {
+  sendMock.mockResolvedValue({
+    ok: true,
+    value: [{ clobTokenIds: '["yes", "no"]', feesEnabled: true }],
+  });
+  window.history.replaceState({}, "", "/market/missing-fee?side=yes");
+  try {
+    await content.reload();
+    const panel = document.getElementById(PANEL_ID);
+    expect(panel?.textContent).toContain("taker fee could not be verified");
+    expect(panel?.querySelector("table")).toBeNull();
+    expect(sendMock.mock.calls.some(([message]) => message.url.includes("/book?"))).toBe(false);
+  } finally {
+    window.history.replaceState({}, "", "/market/initial");
+  }
+});
+
 describe("reload is last-request-wins", () => {
   function marketPayload(token: string, question: string) {
     return [

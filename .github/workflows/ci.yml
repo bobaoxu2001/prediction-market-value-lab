@@ -300,6 +300,8 @@ jobs:
           python -m pytest \
             tests/test_ingest_concurrency_and_rule_roundtrip.py \
             tests/test_job_idempotency.py \
+            tests/test_opportunity_research_feeds.py \
+            tests/test_performance_filters.py \
             tests/test_rule_version_ingestion.py \
             tests/test_rule_versioning.py \
             -q
@@ -368,7 +370,21 @@ jobs:
             exit 1
           fi
           echo "API healthy: $(cat /tmp/health.json)"
-          docker compose down -v --remove-orphans
+      - name: Smoke boot the server-rendered market browser
+        run: |
+          docker compose up -d web
+          for attempt in $(seq 1 30); do
+            if curl --max-time 5 -fsS http://localhost:3000/markets > /tmp/markets.html &&
+                grep -Fq 'markets ingested from Kalshi and Polymarket' /tmp/markets.html; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs web api
+          exit 1
+      - name: Stop the test stack
+        if: always()
+        run: docker compose down -v --remove-orphans
 
   secrets:
     name: Secret scan
