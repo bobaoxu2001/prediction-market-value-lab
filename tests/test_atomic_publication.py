@@ -73,7 +73,7 @@ def _outcome() -> RunOutcome:
         run_id="t",
         scope=resolve_scope(
             event_name="workflow_dispatch",
-            input_scope="smoke",
+            input_scope="full",
             input_market_limit=None,
             input_publish="true",
         ),

@@ -20,7 +20,8 @@ Docs: https://docs.kalshi.com/getting_started/orderbook_responses
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
@@ -221,6 +222,7 @@ class KalshiProvider:
         params: dict[str, Any],
         limit: int,
         max_page_size: int = 1000,
+        accept_row: Callable[[dict[str, Any]], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Follow Kalshi's opaque cursor until ``limit`` rows or exhaustion.
 
@@ -239,14 +241,17 @@ class KalshiProvider:
         page_size = min(max_page_size, max(1, limit))
 
         while len(out) < limit:
-            page_params = {**params, "limit": min(page_size, limit - len(out))}
+            # For a locally filtered page the remaining output count may be one
+            # even when hundreds of venue rows still need to be inspected.
+            request_size = page_size if accept_row else min(page_size, limit - len(out))
+            page_params = {**params, "limit": request_size}
             if cursor:
                 page_params["cursor"] = cursor
             data = await self._client.get_json(path, params=page_params, use_cache=False)
             if not data:
                 break
             rows = data.get(key) or []
-            out.extend(rows)
+            out.extend(row for row in rows if accept_row is None or accept_row(row))
             cursor = data.get("cursor") or None
             if not cursor or cursor in seen_cursors or not rows:
                 break
@@ -285,34 +290,46 @@ class KalshiProvider:
         return event_ticker.split("-", 1)[0]
 
     # ---------------------------------------------------------------- markets
+    async def _open_market_rows(
+        self, *, limit: int, start: datetime, end: datetime, series_ticker: str | None = None
+    ) -> list[dict[str, Any]]:
+        # Kalshi permits close-time bounds with no status or with status=closed.
+        # https://docs.kalshi.com/api-reference/market/get-markets
+        params: dict[str, Any] = {
+            "mve_filter": "exclude",
+            "min_close_ts": int(start.timestamp()),
+            # The query uses whole seconds and an exclusive upper bound.
+            "max_close_ts": int(end.timestamp()) + 1,
+        }
+        if series_ticker is not None:
+            params["series_ticker"] = series_ticker
+        seen: set[str] = set()
+
+        def eligible(row: dict[str, Any]) -> bool:
+            ticker = row.get("ticker")
+            if not ticker or ticker in seen or row.get("mve_collection_ticker"):
+                return False
+            if row.get("status") not in {"open", "active"}:
+                return False
+            close_time = parse_ts(row.get("close_time"))
+            if close_time is None or not start < close_time <= end:
+                return False
+            # A change to close_time while paging can repeat an eligible ticker.
+            seen.add(ticker)
+            return True
+
+        return await self._paginate(
+            "/markets", key="markets", params=params, limit=limit, accept_row=eligible
+        )
+
     async def list_active_markets(
         self, *, limit: int = 500, max_close_days: int = 30
     ) -> list[NormalizedMarket]:
-        """List open markets closing within ``max_close_days``.
-
-        Two filters matter here and both are load-bearing:
-
-        ``max_close_ts``
-            Without it, ``/markets?status=open`` is dominated by Kalshi's
-            auto-generated multivariate parlay markets, which have zero volume and
-            would consume the entire page budget before reaching a tradeable market.
-            Bounding by close time also scopes the fetch to exactly the 24h/7d/30d
-            windows the platform ranks.
-
-        Multivariate exclusion
-            Markets carrying ``mve_collection_ticker`` are combinatorial parlays over
-            other Kalshi markets. They have no independent settlement source, cannot
-            be matched cross-platform, and their "price" is a derived joint
-            probability - so they are excluded from the research universe.
-        """
-        max_close_ts = int(utcnow().timestamp() + max_close_days * 86400)
-        rows = await self._paginate(
-            "/markets",
-            key="markets",
-            params={"status": "open", "max_close_ts": max_close_ts},
-            limit=limit,
+        """List eligible single-market contracts closing within the requested horizon."""
+        now = utcnow()
+        rows = await self._open_market_rows(
+            limit=limit, start=now, end=now + timedelta(days=max_close_days)
         )
-        rows = [r for r in rows if not r.get("mve_collection_ticker")]
         await self.prefetch_series(
             {self.series_ticker_from_event(r.get("event_ticker")) for r in rows}
         )
@@ -345,23 +362,16 @@ class KalshiProvider:
     ) -> list[NormalizedMarket]:
         """Fetch every open market in the series the platform targets directly.
 
-        See :data:`MODELLABLE_SERIES` and :data:`HEAD_TO_HEAD_SPORTS_SERIES`. One
-        request per series, run concurrently, so the whole set costs roughly two
-        dozen requests.
+        See :data:`MODELLABLE_SERIES` and :data:`HEAD_TO_HEAD_SPORTS_SERIES`.
+        Each series is paged independently up to its eligible-market limit.
         """
-        max_close_ts = int(utcnow().timestamp() + max_close_days * 86400)
+        now = utcnow()
+        end = now + timedelta(days=max_close_days)
 
         async def fetch(ticker: str) -> list[dict[str, Any]]:
             try:
-                return await self._paginate(
-                    "/markets",
-                    key="markets",
-                    params={
-                        "status": "open",
-                        "series_ticker": ticker,
-                        "max_close_ts": max_close_ts,
-                    },
-                    limit=per_series_limit,
+                return await self._open_market_rows(
+                    limit=per_series_limit, start=now, end=end, series_ticker=ticker
                 )
             except ProviderError as exc:
                 # A retired or renamed series must not fail the whole scan.
@@ -372,7 +382,7 @@ class KalshiProvider:
         rows: list[dict[str, Any]] = []
         for batch in batches:
             if isinstance(batch, list):
-                rows.extend(r for r in batch if not r.get("mve_collection_ticker"))
+                rows.extend(batch)
 
         await self.prefetch_series(
             {self.series_ticker_from_event(r.get("event_ticker")) for r in rows}

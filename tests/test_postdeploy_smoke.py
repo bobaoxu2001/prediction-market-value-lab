@@ -20,6 +20,7 @@ from postdeploy_smoke import (  # noqa: E402
     WEB_ROUTES,
     Failure,
     SmokeReport,
+    check_market_journey,
     check_routes,
     check_semantics,
 )
@@ -79,6 +80,84 @@ class TestRouteFailuresAreCategorised:
         report = SmokeReport(expected_commit="abc")
         check_routes("https://web", WEB_ROUTES, expect_json=False, report=report)
         assert all(e["category"] == Failure.WEB_UNAVAILABLE for e in report.errors)
+
+
+@pytest.fixture
+def journey_responses():
+    market = {"id": 9876, "provenance": "live", "title": "Will **A & B** win?"}
+    responses = {
+        "https://api/markets?mode=live&status=open&has_orderbook=true&limit=1": (
+            200, json.dumps({"data_mode": "live", "data": [market]})),
+        "https://api/markets/9876": (
+            200, json.dumps({"data_mode": "live", "data": {"market": market}})),
+        "https://web/market/9876": (200, "<h1>Will A &amp; B win?</h1>"),
+    }
+    for side in ("yes", "no"):
+        route = f"/cost/9876?side={side}&size=10&mode=live"
+        # A valid one-sided market prices YES and explains the absence of a NO ask.
+        cost = {"market": market, "priced": side == "yes"}
+        if cost["priced"]:
+            cost["side"] = side
+        responses["https://api" + route] = (200, json.dumps({"data_mode": "live", "data": cost}))
+        responses["https://web" + route] = (
+            200, f'<meta property="og:title" content="{side.upper()} × 10 · Will A &amp; B win?">'
+            '<h1>Will A &amp; B win?</h1>'
+            + ("" if cost["priced"] else "<p>This contract cannot be priced</p>"),
+        )
+    return responses
+
+
+def test_market_journey_follows_current_live_catalogue_once(monkeypatch, journey_responses):
+    import postdeploy_smoke
+
+    calls = []
+    def get(url):
+        calls.append(url)
+        return journey_responses[url]
+
+    monkeypatch.setattr(postdeploy_smoke, "_get", get)
+    report = SmokeReport(expected_commit="abc")
+    check_market_journey("https://api", "https://web", report)
+    assert not report.errors
+    assert report.routes[0]["market_id"] == 9876
+    assert sorted(calls) == sorted(journey_responses)
+    assert [r["url"] for r in report.routes] == calls
+
+
+@pytest.mark.parametrize(("host", "original", "replacement", "category"), [
+    ("api", '"id": 9876', '"id": 38', Failure.SNAPSHOT_SEMANTICS),
+    ("api", '"priced": true', '"priced": "true"', Failure.SNAPSHOT_SEMANTICS),
+    ("api", '"side": "yes"', '"side": "no"', Failure.SNAPSHOT_SEMANTICS),
+    ("web", "YES × 10", "NO × 10", Failure.DRIFT),
+    ("web", "YES × 10", "YES × 100", Failure.DRIFT),
+    ("web", 'Will A &amp; B win?"', 'Contract cost"', Failure.DRIFT),
+    ("web", "<h1>Will A &amp; B win?</h1>", "<h1>Wrong market</h1>", Failure.WEB_UNAVAILABLE),
+    ("web", "</h1>", "</h1><p>Data temporarily unavailable</p>", Failure.WEB_UNAVAILABLE),
+    ("web", "</h1>", "</h1><p>This contract cannot be priced</p>", Failure.DRIFT),
+])
+def test_market_journey_rejects_false_greens(monkeypatch, journey_responses, host,
+                                            original, replacement, category):
+    key = f"https://{host}/cost/9876?side=yes&size=10&mode=live"
+    status, body = journey_responses[key]
+    assert original in body
+    journey_responses[key] = status, body.replace(original, replacement)
+    _stub(monkeypatch, journey_responses)
+    report = SmokeReport(expected_commit="abc")
+    check_market_journey("https://api", "https://web", report)
+    assert category in [item["category"] for item in report.errors]
+
+
+@pytest.mark.parametrize("catalog", [
+    {"data_mode": "live", "data": []},
+    {"data_mode": "demo", "data": [{"id": 7, "provenance": "demo"}]},
+    {"data_mode": "live", "data": [{"id": True, "provenance": "live"}]},
+])
+def test_market_journey_reports_missing_live_selection(monkeypatch, catalog):
+    _stub(monkeypatch, {"&limit=1": (200, json.dumps(catalog))})
+    report = SmokeReport(expected_commit="abc")
+    check_market_journey("https://api", "https://web", report)
+    assert len(report.routes) == 1
+    assert report.errors[0]["category"] == Failure.SNAPSHOT_SEMANTICS
 
 
 class TestSnapshotSemantics:

@@ -12,6 +12,7 @@ published fee schedules, and places no orders.
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -22,7 +23,8 @@ from sqlalchemy.orm import Session
 from pmvl_shared.config import get_settings
 from pmvl_shared.enums import Side
 from pmvl_shared.money import D
-from pmvl_shared.timeutil import horizons_for
+from pmvl_shared.schemas import OrderBook
+from pmvl_shared.timeutil import horizon_for
 
 from pmvl_markets.db_models import Market
 from pmvl_markets.ingest.runner import _market_from_row
@@ -30,6 +32,7 @@ from pmvl_markets.ingest.store import latest_orderbook, orderbook_from_snapshot
 from pmvl_markets.pricing.cost_truth import DEFAULT_LADDER, analyse_cost
 
 from ..deps import DataMode, DbDep, ModeDep, apply_provenance, envelope
+from ..snapshot_timing import horizon_reference_time
 
 router = APIRouter(prefix="/cost", tags=["cost"])
 
@@ -85,6 +88,18 @@ def _load_market(db: Session, market_id: int, mode: DataMode) -> Market:
     if market is None:
         raise HTTPException(404, "market not found")
     return market
+
+
+def _book_for_side(
+    db: Session, row: Market, side: Side, mode: DataMode
+) -> tuple[OrderBook | None, datetime | None]:
+    """Use one observation for both a side's ask and its timestamp."""
+    snapshot = latest_orderbook(db, row.id, provenances=mode.provenances)
+    if snapshot is not None:
+        book = orderbook_from_snapshot(db, snapshot, row)
+        if book.best_ask(side) is not None:
+            return book, snapshot.observed_at
+    return None, row.quote_observed_at
 
 
 #: Markets sampled per category for the sector comparison.
@@ -178,14 +193,7 @@ def cost_by_category(
             continue
 
         market = _market_from_row(row)
-        snapshot = latest_orderbook(db, row.id)
-        book = None
-        observed_at = row.quote_observed_at
-        if snapshot is not None:
-            candidate = orderbook_from_snapshot(db, snapshot, row)
-            if not candidate.is_empty:
-                book = candidate
-                observed_at = snapshot.observed_at
+        book, observed_at = _book_for_side(db, row, side, mode)
 
         summary_ask = row.best_yes_ask if side == Side.YES else row.best_no_ask
         truth = analyse_cost(
@@ -195,6 +203,7 @@ def cost_by_category(
             requested_size=requested,
             summary_ask=summary_ask,
             quote_observed_at=observed_at,
+            valuation_at=observed_at if get_settings().snapshot_mode else None,
             ladder=(),
         )
         if truth is None or truth.requested is None:
@@ -305,14 +314,7 @@ def market_cost(
     # The book is preferred and the venue summary is the labelled fallback. Which
     # one was used is reported as `quote_source`, and the caveat list says what the
     # fallback cannot compute.
-    snapshot = latest_orderbook(db, row.id)
-    book = None
-    observed_at = row.quote_observed_at
-    if snapshot is not None:
-        candidate = orderbook_from_snapshot(db, snapshot, row)
-        if not candidate.is_empty:
-            book = candidate
-            observed_at = snapshot.observed_at
+    book, observed_at = _book_for_side(db, row, side, mode)
 
     summary_ask = row.best_yes_ask if side == Side.YES else row.best_no_ask
 
@@ -323,12 +325,13 @@ def market_cost(
         requested_size=requested,
         summary_ask=summary_ask,
         quote_observed_at=observed_at,
+        valuation_at=observed_at if get_settings().snapshot_mode else None,
     )
     if truth is None:
         # No ask from any source. Said plainly rather than returned as a zero cost.
         return envelope(
             {
-                "market": _identity(row),
+                "market": _identity(row, horizon_reference_time(db, mode)),
                 "priced": False,
                 "reason": (
                     "No ask price was observed for this side from either the order "
@@ -341,7 +344,7 @@ def market_cost(
         )
 
     payload = truth.as_dict()
-    payload["market"] = _identity(row)
+    payload["market"] = _identity(row, horizon_reference_time(db, mode))
     payload["priced"] = True
     payload["basis"] = {
         "measured": MEASURED_BASIS,
@@ -351,8 +354,7 @@ def market_cost(
     return envelope(payload, mode)
 
 
-def _identity(row: Market) -> dict[str, Any]:
-    horizons = horizons_for(row.expected_resolution_time)
+def _identity(row: Market, as_of: datetime | None) -> dict[str, Any]:
     return {
         "id": row.id,
         "platform": row.platform,
@@ -367,7 +369,8 @@ def _identity(row: Market) -> dict[str, Any]:
         "fee_type": row.fee_type,
         "min_order_size": row.min_order_size,
         "expected_resolution_time": row.expected_resolution_time,
-        "horizon": horizons[0] if horizons else None,
+        "provenance": row.provenance,
+        "horizon": horizon_for(row.expected_resolution_time, now=as_of) if as_of else None,
         "volume_24h": row.volume_24h,
     }
 
@@ -432,17 +435,11 @@ def cost_index(
     stmt = stmt.order_by(Market.volume_24h.desc()).limit(max(limit * 6, 300))
 
     rows = list(db.scalars(stmt))
+    as_of = horizon_reference_time(db, mode)
     priced: list[dict[str, Any]] = []
     for row in rows:
         market = _market_from_row(row)
-        snapshot = latest_orderbook(db, row.id)
-        book = None
-        observed_at = row.quote_observed_at
-        if snapshot is not None:
-            candidate = orderbook_from_snapshot(db, snapshot, row)
-            if not candidate.is_empty:
-                book = candidate
-                observed_at = snapshot.observed_at
+        book, observed_at = _book_for_side(db, row, side, mode)
         summary_ask = row.best_yes_ask if side == Side.YES else row.best_no_ask
         truth = analyse_cost(
             market,
@@ -451,6 +448,7 @@ def cost_index(
             requested_size=requested,
             summary_ask=summary_ask,
             quote_observed_at=observed_at,
+            valuation_at=observed_at if get_settings().snapshot_mode else None,
             ladder=(),  # the index needs the requested size only
         )
         if truth is None or truth.requested is None:
@@ -464,7 +462,7 @@ def cost_index(
             continue
         priced.append(
             {
-                "market": _identity(row),
+                "market": _identity(row, as_of),
                 "quote_source": truth.quote_source,
                 "depth_known": truth.depth_known,
                 "is_stale": truth.is_stale,
@@ -511,14 +509,7 @@ def cost_ladder(
     """
     row = _load_market(db, market_id, mode)
     market = _market_from_row(row)
-    snapshot = latest_orderbook(db, row.id)
-    book = None
-    observed_at = row.quote_observed_at
-    if snapshot is not None:
-        candidate = orderbook_from_snapshot(db, snapshot, row)
-        if not candidate.is_empty:
-            book = candidate
-            observed_at = snapshot.observed_at
+    book, observed_at = _book_for_side(db, row, side, mode)
     summary_ask = row.best_yes_ask if side == Side.YES else row.best_no_ask
     truth = analyse_cost(
         market,
@@ -526,13 +517,14 @@ def cost_ladder(
         book=book,
         summary_ask=summary_ask,
         quote_observed_at=observed_at,
+        valuation_at=observed_at if get_settings().snapshot_mode else None,
         ladder=DEFAULT_LADDER,
     )
     if truth is None:
         raise HTTPException(404, "no observed ask price for this side")
     return envelope(
         {
-            "market": _identity(row),
+            "market": _identity(row, horizon_reference_time(db, mode)),
             "quote_source": truth.quote_source,
             "depth_known": truth.depth_known,
             "nominal_price": truth.nominal_price,

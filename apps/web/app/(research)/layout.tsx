@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { apiGet } from "@/lib/api";
+import { apiGet, type SystemInfo } from "@/lib/api";
 import { SnapshotBanner } from "@/components/ui";
 import { ModeNav, ModeSwitch } from "@/components/mode-nav";
 import { ThemeToggle } from "@/components/ThemeToggle";
@@ -42,20 +42,23 @@ export default async function ResearchLayout({
   // Probed once per request, above the header, because the mode switch needs to know
   // whether this deployment serves a frozen snapshot before it can name the mode.
   // A failure here must never blank the site.
-  let snapshotActive = false;
+  let snapshotActive: boolean | null = null;
   let latestQuoteAt: string | null = null;
   let arbitrageScanAt: string | null = null;
   let staleLiveData = false;
+  let freshnessUnknown = true;
+  let venueCoverage: SystemInfo["venue_quote_coverage"];
   try {
     const sys = await apiGet<{
       snapshot_mode?: boolean;
+      venue_quote_coverage?: SystemInfo["venue_quote_coverage"];
       freshest_quote_observed_at?: string | null;
       snapshot_timing?: {
         freshest_quote_observed_at?: string | null;
         arbitrage_scan_at?: string | null;
       } | null;
     }>("/system");
-    snapshotActive = Boolean(sys?.data?.snapshot_mode);
+    snapshotActive = sys?.data?.snapshot_mode ?? null;
     // Prefer the timing block, which names each instant; fall back to the legacy
     // top-level field so an older API still labels the banner correctly.
     latestQuoteAt =
@@ -64,8 +67,10 @@ export default async function ResearchLayout({
       null;
     arbitrageScanAt = sys?.data?.snapshot_timing?.arbitrage_scan_at ?? null;
     const latestMs = latestQuoteAt ? Date.parse(latestQuoteAt) : Number.NaN;
+    freshnessUnknown = snapshotActive === null || !Number.isFinite(latestMs);
+    venueCoverage = sys?.data?.venue_quote_coverage;
     staleLiveData =
-      !snapshotActive &&
+      snapshotActive === false &&
       Number.isFinite(latestMs) &&
       Date.now() - latestMs > 30 * 60 * 1000;
   } catch {
@@ -101,8 +106,10 @@ export default async function ResearchLayout({
 
       <main id="main" className="mx-auto max-w-7xl px-4 py-6">
         <SnapshotBanner
-          active={snapshotActive}
+          active={snapshotActive === true}
           staleLiveData={staleLiveData}
+          freshnessUnknown={freshnessUnknown}
+          venueCoverage={venueCoverage}
           latestQuoteAt={latestQuoteAt}
           arbitrageScanAt={arbitrageScanAt}
         />

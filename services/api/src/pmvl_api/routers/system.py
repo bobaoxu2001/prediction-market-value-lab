@@ -6,12 +6,12 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Query
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from pmvl_shared.cadence import DeploymentMode
 from pmvl_shared.config import get_settings
-from pmvl_shared.enums import DataProvenance
+from pmvl_shared.enums import DataProvenance, Platform
 from pmvl_shared.timeutil import utcnow
 
 from pmvl_markets.db_models import (
@@ -103,11 +103,27 @@ def system(db: Session = DbDep, mode: DataMode = ModeDep) -> dict[str, Any]:
         DeploymentMode.READ_ONLY_SNAPSHOT if SNAPSHOT_MODE else settings.deployment_mode
     )
     pipeline = pipeline_status(db, deployment_mode)
-    timing = snapshot_timing(db)
+    timing = snapshot_timing(db, mode)
     # Kept at the top level because clients read it, but it is the single most
     # recent observation in the database - not a capture time for the dataset.
     # `snapshot_timing` carries the spread that makes that unambiguous.
     freshest_quote = timing["freshest_quote_observed_at"]
+    # These are historical market summaries with an observed ask, independent
+    # of whether the contract is still open or has executable depth today.
+    venues = (Platform.KALSHI.value, Platform.POLYMARKET.value)
+    coverage = {
+        platform: {"market_count": count, "latest_observed_at": latest_at}
+        for platform, count, latest_at in db.execute(
+            select(Market.platform, func.count(Market.id), func.max(Market.quote_observed_at))
+            .where(
+                Market.platform.in_(venues),
+                Market.provenance == DataProvenance.LIVE.value,
+                Market.quote_observed_at.is_not(None),
+                or_(Market.best_yes_ask.is_not(None), Market.best_no_ask.is_not(None)),
+            )
+            .group_by(Market.platform)
+        )
+    }
 
     return envelope(
         {
@@ -121,6 +137,10 @@ def system(db: Session = DbDep, mode: DataMode = ModeDep) -> dict[str, Any]:
             "provenance_split": provenance_split,
             "jobs": jobs,
             "freshest_quote_observed_at": freshest_quote,
+            "venue_quote_coverage": [
+                {"platform": venue, **coverage.get(venue, {"market_count": 0, "latest_observed_at": None})}
+                for venue in venues
+            ],
             "freshest_quote_observed_at_note": QUOTE_SPREAD_NOTE,
             "snapshot_timing": timing,
             "data_sources": [

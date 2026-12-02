@@ -33,7 +33,9 @@ from pmvl_shared.manifest import (  # noqa: E402
     sha256_of,
     verify_artifact,
 )
+from pmvl_shared.publication_freshness import publication_quote_evidence  # noqa: E402
 from pmvl_shared.snapshot_artifact import verify_compressed_snapshot  # noqa: E402
+from pmvl_shared.timeutil import parse_ts, utcnow  # noqa: E402
 
 _COMMIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{12}|[0-9a-f]{40})$")
 
@@ -195,10 +197,32 @@ def check(
                 f"{actual_parent_sha[:16]}.... Re-run the pipeline."
             )
 
-    if run_report and not run_report.exists():
+    if run_report is None:
+        problems.append("candidate publication requires a full run report")
+    elif not run_report.exists():
         problems.append(f"run report is missing: {run_report}")
     elif run_report:
         report = json.loads(run_report.read_text())
+        if report.get("scope_kind") != "full":
+            problems.append("candidate publication requires a full run, not smoke scope")
+        start = report.get("run_started_at")
+        end = report.get("run_finished_at")
+        if not isinstance(start, str) or not isinstance(end, str):
+            problems.append("candidate report is missing its observation window")
+        else:
+            try:
+                started_at, finished_at = parse_ts(start), parse_ts(end)
+            except (OverflowError, OSError, ValueError):
+                started_at = finished_at = None
+            if started_at is None or finished_at is None:
+                problems.append("candidate report has an invalid observation window")
+            else:
+                evidence, coverage_problems = publication_quote_evidence(
+                    candidate, run_started_at=started_at, run_finished_at=finished_at, now=utcnow()
+                )
+                problems.extend(coverage_problems)
+                if report.get("publication_quote_evidence") != evidence:
+                    problems.append("reported per-venue quote evidence differs from the candidate")
         report_checks = {
             "snapshot_id": report.get("candidate_snapshot_id"),
             "uncompressed_sha256": (
@@ -250,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--published", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--published-manifest", default=None)
-    parser.add_argument("--report", default=None)
+    parser.add_argument("--report", required=True)
     args = parser.parse_args(argv)
 
     candidate_arg = args.candidate_raw or args.candidate

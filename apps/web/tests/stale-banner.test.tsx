@@ -40,6 +40,22 @@ describe("research freshness banner", () => {
     expect(container.textContent).toBe("");
   });
 
+  it("shows venue-specific coverage for the frozen snapshot", () => {
+    render(<SnapshotBanner active venueCoverage={[
+      { platform: "kalshi", market_count: 2, latest_observed_at: "2026-08-12T11:00:00Z" },
+      { platform: "polymarket", market_count: 0, latest_observed_at: null },
+    ]} />);
+    const venues = screen.getByRole("list", { name: "Recorded venue ask quotes" });
+    expect(venues.textContent).toMatch(/Kalshi.*2 markets.*Aug 12, 2026.*11:00 UTC/);
+    expect(venues.textContent).toMatch(/Polymarket.*No timestamped asks recorded/);
+    expect(screen.getByRole("link", { name: "View system status" }).getAttribute("href")).toBe("/system");
+  });
+
+  it("explains an unknown quote time when the system API cannot confirm freshness", () => {
+    render(<SnapshotBanner freshnessUnknown />);
+    expect(screen.getByRole("status").textContent).toMatch(/quote freshness unavailable/i);
+  });
+
   it("always labels a frozen snapshot", () => {
     render(<SnapshotBanner active latestQuoteAt="2026-08-13T11:59:00Z" />);
 

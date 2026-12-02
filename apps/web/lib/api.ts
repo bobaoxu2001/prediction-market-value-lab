@@ -203,6 +203,8 @@ export interface CostAtSize {
 }
 
 export interface CostMarketIdentity {
+  /** Absent on older API versions. */
+  provenance?: string;
   id: number;
   platform: string;
   platform_market_id: string;
@@ -401,6 +403,11 @@ export interface SystemInfo {
   provenance_split: Record<string, Record<string, number>>;
   jobs: JobStatusRow[];
   freshest_quote_observed_at: string | null;
+  venue_quote_coverage?: Array<{
+    platform: "kalshi" | "polymarket";
+    market_count: number;
+    latest_observed_at: string | null;
+  }>;
   deployment_mode?: string | null;
   /** Configured cadence AND whether anything executes it. Rendering the cadence
       without `cadence_notice` states something the deployment cannot back up. */

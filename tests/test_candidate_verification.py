@@ -13,6 +13,9 @@ was computing, promoting this candidate would silently discard it.
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 import sys
 from pathlib import Path
 
@@ -63,10 +66,102 @@ def published(tmp_path):  # noqa: ANN001, ANN201
     return path
 
 
+@pytest.fixture()
+def full_run(candidate, tmp_path, monkeypatch):
+    db, manifest = candidate
+    db.unlink()
+    with closing(sqlite3.connect(db)) as con:
+        con.executescript("""
+            CREATE TABLE markets (id, platform, provenance, status, accepting_orders, close_time);
+            CREATE TABLE orderbook_snapshots (id, market_id, observed_at, source_timestamp, provenance);
+            CREATE TABLE orderbook_levels (snapshot_id, is_ask, side, price, size);
+            INSERT INTO markets VALUES (1, 'kalshi', 'live', 'open', 1, NULL),
+                                       (2, 'polymarket', 'live', 'open', 1, NULL);
+            INSERT INTO orderbook_snapshots VALUES
+                (1, 1, '2026-12-01 01:22:00', NULL, 'live'),
+                (2, 2, '2026-12-01 01:24:00', '2026-12-01 01:23:20', 'live');
+            INSERT INTO orderbook_levels VALUES (1, 1, 'yes', '0.45', '2'),
+                                                (2, 1, 'no', '0.8', '4');
+        """)
+    meta = json.loads(manifest.read_text())
+    meta.update(sha256=sha256_of(db), file_size_bytes=db.stat().st_size)
+    manifest.write_text(json.dumps(meta))
+    report = tmp_path / "run-report.json"
+    report.write_text(json.dumps({
+        "publication_eligible": True,
+        "scope_kind": "full",
+        "run_started_at": "2026-12-01T01:20:00Z",
+        "run_finished_at": "2026-12-01T01:25:00Z",
+        "publication_quote_evidence": {
+            "kalshi": {"market_count": 1, "latest_observed_at": "2026-12-01T01:22:00Z"},
+            "polymarket": {"market_count": 1, "latest_observed_at": "2026-12-01T01:24:00Z"},
+        },
+    }))
+    monkeypatch.setattr("verify_candidate.utcnow", lambda: datetime(
+        2026, 12, 1, 1, 30, tzinfo=timezone.utc
+    ))
+    return db, manifest, report
+
+
 class TestAGoodCandidatePasses:
-    def test_no_problems(self, candidate, published) -> None:  # noqa: ANN001
-        db, manifest = candidate
-        assert check(db, manifest, published) == []
+    def test_no_problems(self, full_run, published):
+        db, manifest, report = full_run
+        assert check(db, manifest, published, run_report=report) == []
+
+
+@pytest.mark.parametrize("mutation, expected", [
+    ("UPDATE markets SET provenance='demo' WHERE id=2", "polymarket: no usable"),
+    ("UPDATE orderbook_snapshots SET provenance='fixture' WHERE id=2", "polymarket: no usable"),
+    ("UPDATE markets SET status='settled' WHERE id=2", "polymarket: no usable"),
+    ("UPDATE markets SET close_time='2026-11-30' WHERE id=2", "polymarket: no usable"),
+    ("UPDATE markets SET accepting_orders=0 WHERE id=2", "polymarket: no usable"),
+    ("UPDATE orderbook_levels SET size='0' WHERE snapshot_id=2", "polymarket: no usable"),
+    ("UPDATE orderbook_levels SET is_ask=0 WHERE snapshot_id=2", "polymarket: no usable"),
+    ("UPDATE orderbook_snapshots SET observed_at='2026-11-30' WHERE id=2", "polymarket: no usable"),
+    ("UPDATE orderbook_snapshots SET observed_at='2026-12-02' WHERE id=2", "polymarket: usable order book has a future"),
+    ("UPDATE orderbook_snapshots SET source_timestamp='2026-11-30' WHERE id=2", "polymarket: no usable"),
+])
+def test_publish_rechecks_each_venue_from_candidate(full_run, published, mutation, expected):
+    db, manifest, report = full_run
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(mutation)
+        con.commit()
+    meta = json.loads(manifest.read_text())
+    meta.update(sha256=sha256_of(db), file_size_bytes=db.stat().st_size)
+    manifest.write_text(json.dumps(meta))
+    problems = check(db, manifest, published, run_report=report)
+    assert any(expected in issue for issue in problems)
+
+
+def test_publish_rejects_smoke_even_with_current_data(full_run, published):
+    db, manifest, report = full_run
+    data = json.loads(report.read_text())
+    data["scope_kind"] = "smoke"
+    report.write_text(json.dumps(data))
+    assert any("full run" in issue for issue in check(db, manifest, published, run_report=report))
+
+
+def test_publish_rejects_edited_venue_evidence(full_run, published):
+    db, manifest, report = full_run
+    data = json.loads(report.read_text())
+    data["publication_quote_evidence"]["kalshi"]["market_count"] = 20
+    report.write_text(json.dumps(data))
+    assert any("differs from the candidate" in issue
+               for issue in check(db, manifest, published, run_report=report))
+
+
+def test_publish_rejects_delayed_candidate(full_run, published, monkeypatch):
+    monkeypatch.setattr("verify_candidate.utcnow", lambda: datetime(
+        2026, 12, 1, 3, 30, tzinfo=timezone.utc
+    ))
+    db, manifest, report = full_run
+    problems = check(db, manifest, published, run_report=report)
+    assert any("two hours old" in issue for issue in problems)
+
+
+def test_publish_rejects_missing_report(full_run, published):
+    db, manifest, _ = full_run
+    assert any("requires a full run report" in issue for issue in check(db, manifest, published))
 
 
 class TestTamperingIsCaught:
@@ -205,3 +300,26 @@ class TestMissingFiles:
         )
 
         assert any("run report is missing" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE orderbook_snapshots SET source_timestamp='2026-11-30 23:35:00' WHERE id=2",
+    "UPDATE markets SET close_time='2026-12-01 01:45:00' WHERE id=2",
+])
+def test_delayed_publication_needs_a_still_open_market_with_recent_exchange_data(
+    full_run, published, monkeypatch, change
+):
+    db, manifest, report = full_run
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(change)
+        con.commit()
+    meta = json.loads(manifest.read_text())
+    meta["sha256"] = sha256_of(db)
+    manifest.write_text(json.dumps(meta))
+    assert check(db, manifest, published, run_report=report) == []
+    monkeypatch.setattr("verify_candidate.utcnow", lambda: datetime(
+        2026, 12, 1, 2, 15, tzinfo=timezone.utc
+    ))
+    assert check(db, manifest, published, run_report=report) == [
+        "polymarket: no still-open market with a fresh in-run ask at publication"
+    ]

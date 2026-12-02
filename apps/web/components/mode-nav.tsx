@@ -66,7 +66,7 @@ export function ModeNav({
  * Segmented Live/Demo control. Keeps the current path and every other query
  * parameter, so switching mode never also resets a filter or a horizon tab.
  */
-export function ModeSwitch({ snapshot = false }: { snapshot?: boolean }) {
+export function ModeSwitch({ snapshot = false }: { snapshot?: boolean | null }) {
   const pathname = usePathname();
   const params = useSearchParams();
   // The guided demo always serves demo data, so the control must show Demo there
@@ -74,6 +74,8 @@ export function ModeSwitch({ snapshot = false }: { snapshot?: boolean }) {
   // the page it sits above.
   const mode =
     params.get("mode") === "demo" || pathname.startsWith("/demo") ? "demo" : "live";
+  const longLabel = snapshot === null ? "Research" : snapshot ? "Research snapshot" : "Live pipeline";
+  const shortLabel = snapshot === null ? "Research" : snapshot ? "Snapshot" : "Live";
 
   const hrefFor = (target: "live" | "demo") => {
     const next = new URLSearchParams(params.toString());
@@ -100,14 +102,10 @@ export function ModeSwitch({ snapshot = false }: { snapshot?: boolean }) {
               pushed the nav off screen entirely. The meaning has to survive the
               abbreviation - "Live" vs "Snapshot" is the distinction that matters. */}
           <span className="hidden sm:inline">
-            {target === "live"
-              ? snapshot
-                ? "Research snapshot"
-                : "Live pipeline"
-              : "Synthetic demo"}
+            {target === "live" ? longLabel : "Synthetic demo"}
           </span>
           <span className="sm:hidden">
-            {target === "live" ? (snapshot ? "Snapshot" : "Live") : "Demo"}
+            {target === "live" ? shortLabel : "Demo"}
           </span>
         </Link>
       ))}

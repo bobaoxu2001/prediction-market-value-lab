@@ -56,6 +56,7 @@ import sys
 import tempfile
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,8 @@ from pmvl_shared.pipeline_dag import (  # noqa: E402
     execution_order,
     publication_blockers,
 )
+from pmvl_shared.publication_freshness import publication_quote_evidence  # noqa: E402
+from pmvl_shared.timeutil import iso, utcnow  # noqa: E402
 
 PUBLISHED_DB = ROOT / "data" / "pmvl-snapshot.db"
 PUBLISHED_GZIP = ROOT / "data" / "pmvl-snapshot.db.gz"
@@ -121,12 +124,17 @@ class Scope:
     market_limit: int | None
     publish: bool
     bootstrap_allowed: bool
+    rehearsal: bool = False
+
+    @property
+    def kind(self) -> str:
+        return "full" if self.market_limit is None else "smoke"
 
     @property
     def label(self) -> str:
         limit = "unlimited" if self.market_limit is None else str(self.market_limit)
         return (
-            f"event={self.event} scope={'smoke' if self.market_limit else 'full'} "
+            f"event={self.event} scope={self.kind} "
             f"market_limit={limit} publish={self.publish} "
             f"bootstrap_allowed={self.bootstrap_allowed}"
         )
@@ -138,6 +146,7 @@ def resolve_scope(
     input_scope: str | None,
     input_market_limit: str | None,
     input_publish: str | None,
+    rehearse_full: bool = False,
 ) -> Scope:
     """Decide the run's scope from the event, never from a truthy expression.
 
@@ -146,10 +155,20 @@ def resolve_scope(
     manual smoke default to production runs. Branching on the event name makes the
     scheduled case a deliberate decision instead of a fallback.
     """
+    if rehearse_full:
+        if event_name != "push" or (input_publish or "").strip().lower() == "true":
+            raise PipelineError("a full rehearsal requires a read-only push")
+        if input_market_limit or (input_scope and input_scope != "full"):
+            raise PipelineError("a full rehearsal cannot take a smoke limit")
+        return Scope(event_name, market_limit=None, publish=False, bootstrap_allowed=False, rehearsal=True)
+
     if event_name == "workflow_dispatch":
         scope = (input_scope or "smoke").strip().lower()
         if scope not in ("smoke", "full"):
             raise PipelineError(f"unknown scope {scope!r}; expected 'smoke' or 'full'")
+        publish = (input_publish or "").strip().lower() == "true"
+        if scope != "full" and publish:
+            raise PipelineError("publication requires a full refresh")
         if scope == "full":
             limit = None
         else:
@@ -157,7 +176,7 @@ def resolve_scope(
         return Scope(
             event=event_name,
             market_limit=limit,
-            publish=(input_publish or "").strip().lower() == "true",
+            publish=publish,
             # Only a human dispatch may start from nothing. A scheduled run that
             # cannot find its parent must fail rather than quietly rebuild history
             # from an empty database.
@@ -187,6 +206,9 @@ def resolve_scope(
 class RunOutcome:
     run_id: str
     scope: Scope
+    run_started_at: datetime | None = None
+    run_finished_at: datetime | None = None
+    publication_quote_evidence: dict[str, dict] = field(default_factory=dict)
     statuses: dict[str, JobStatus] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
     parent_snapshot_id: str | None = None
@@ -242,6 +264,13 @@ class RunOutcome:
             "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
             "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
             "scope": self.scope.label,
+            "scope_kind": self.scope.kind,
+            "rehearsal": self.scope.rehearsal,
+            "event": self.scope.event,
+            "source_commit_sha": os.environ.get("PMVL_COMMIT_SHA") or os.environ.get("GITHUB_SHA"),
+            "run_started_at": iso(self.run_started_at),
+            "run_finished_at": iso(self.run_finished_at),
+            "publication_quote_evidence": self.publication_quote_evidence,
             "statuses": {k: v.value for k, v in self.statuses.items()},
             "skipped": self.skipped,
             "parent_snapshot_id": self.parent_snapshot_id,
@@ -291,7 +320,8 @@ class RunOutcome:
         that WOULD be publishable, and the publish job needs to know that.
         """
         return (
-            not self.publication_blockers
+            self.scope.kind == "full"
+            and not self.publication_blockers
             and self.candidate_disposition
             in (CandidateDisposition.UPLOADED_FOR_PUBLISH, CandidateDisposition.PUBLISHED)
         )
@@ -798,6 +828,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "manual"))
     parser.add_argument("--scope", default=os.environ.get("INPUT_SCOPE"))
     parser.add_argument("--market-limit", default=os.environ.get("INPUT_MARKET_LIMIT"))
+    parser.add_argument("--rehearse-full", action="store_true",
+                        help="validate a full refresh on a push and discard the candidate")
     parser.add_argument("--publish", default=os.environ.get("INPUT_PUBLISH"))
     parser.add_argument("--work-dir", default=None)
     parser.add_argument(
@@ -812,12 +844,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    if args.rehearse_full and (args.candidate_out or args.work_dir):
+        parser.error("a rehearsal uses a temporary database and may retain only the JSON report")
 
     scope = resolve_scope(
         event_name=args.event,
         input_scope=args.scope,
         input_market_limit=args.market_limit,
         input_publish=args.publish,
+        rehearse_full=args.rehearse_full,
     )
     outcome = RunOutcome(run_id=uuid.uuid4().hex[:16], scope=scope)
 
@@ -853,7 +888,9 @@ def main(argv: list[str] | None = None) -> int:
             f"{outcome.migration_end_revision}"
         )
 
+        outcome.run_started_at = utcnow()
         asyncio.run(run_jobs(scope, outcome))
+        outcome.run_finished_at = utcnow()
 
         outcome.publication_blockers = publication_blockers(outcome.statuses)
         for name in JOB_BY_NAME:
@@ -877,6 +914,16 @@ def main(argv: list[str] | None = None) -> int:
             # It only makes the reason survive.
             try:
                 candidate = build_and_validate_candidate(work_dir, operational, outcome)
+                if scope.kind == "full":
+                    outcome.publication_quote_evidence, problems = publication_quote_evidence(
+                        candidate,
+                        run_started_at=outcome.run_started_at,
+                        run_finished_at=outcome.run_finished_at,
+                        now=utcnow(),
+                    )
+                    print("publication quote evidence: " + json.dumps(outcome.publication_quote_evidence))
+                    if problems:
+                        raise PipelineError("; ".join(problems))
             except PipelineError as exc:
                 outcome.candidate_disposition = CandidateDisposition.NOT_BUILT
                 outcome.candidate_failure = str(exc)
@@ -889,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(f"candidate validated: {candidate.name}")
 
-            if args.candidate_out:
+            if args.candidate_out and scope.kind == "full":
                 # Copied to a durable path so a SEPARATE publish job can collect
                 # it. The research job holds a read-only token and must not be the
                 # thing that writes to the repository; handing the artefact over is
@@ -913,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.report).write_text(json.dumps(outcome.as_dict(), indent=2) + "\n")
 
         failed = [n for n, s in outcome.statuses.items() if s is JobStatus.FAILED]
-        return 1 if failed else 0
+        return int(bool(failed or outcome.publication_blockers))
     finally:
         if owned_dir and work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)

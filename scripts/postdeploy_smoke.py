@@ -33,7 +33,9 @@ from typing import Any
 API_ROUTES = (
     "/health",
     "/system",
-    "/markets/630",
+    "/opportunities?mode=live",
+    "/opportunities/summary?mode=live",
+    "/opportunities/funnel?mode=live",
     "/arbitrage?view=actionable",
     "/arbitrage?view=diagnostics",
 )
@@ -42,7 +44,6 @@ WEB_ROUTES = (
     "/system",
     "/arbitrage",
     "/markets",
-    "/market/630",
     "/backtest?mode=demo",
 )
 
@@ -143,18 +144,32 @@ class _PageText(HTMLParser):
         super().__init__()
         self.parts: list[str] = []
         self.skip_text = False
+        self.in_heading = False
+        self.headings: list[str] = []
+        self.og_titles: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
         if tag in ("script", "style"):
             self.skip_text = True
+        elif tag == "h1":
+            self.in_heading = True
+            self.headings.append("")
+        elif tag == "meta":
+            meta = dict(attrs)
+            if meta.get("property") == "og:title":
+                self.og_titles.append(meta.get("content") or "")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("script", "style"):
             self.skip_text = False
+        elif tag == "h1":
+            self.in_heading = False
 
     def handle_data(self, data: str) -> None:
         if not self.skip_text:
             self.parts.append(data)
+            if self.in_heading:
+                self.headings[-1] += data
 
 
 def _web_commit(base: str) -> str:
@@ -201,33 +216,96 @@ def wait_for_commit(api: str, web: str, expected: str, report: SmokeReport, *, m
     return False
 
 
+def _read_route(url: str, *, expect_json: bool, report: SmokeReport) -> Any:
+    """Record transport and content errors, and return the body from this same request."""
+    status, body = _get(url)
+    entry = {"url": url, "status": status, "json": None}
+    report.routes.append(entry)
+    print(f"  {status}  {url}")
+    if status == 0:
+        report.fail(Failure.API_UNAVAILABLE if expect_json else Failure.WEB_UNAVAILABLE,
+                    f"{url}: {body[:120]}")
+    elif status != 200:
+        report.fail(Failure.UNEXPECTED_404 if status == 404 else Failure.UNEXPECTED_5XX,
+                    f"{url} returned {status}")
+    elif not expect_json:
+        return body
+    else:
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            entry["json"] = False
+            report.fail(Failure.INVALID_JSON, f"{url} returned non-JSON")
+        else:
+            entry["json"] = True
+            return data
+    return None
+
+
 def check_routes(base: str, routes: tuple[str, ...], *, expect_json: bool, report: SmokeReport) -> None:
     for route in routes:
-        status, body = _get(f"{base}{route}")
-        entry = {"url": base + route, "status": status, "json": None}
-        if status == 0:
-            report.fail(
-                Failure.API_UNAVAILABLE if expect_json else Failure.WEB_UNAVAILABLE,
-                f"{route}: {body[:120]}",
-            )
-        elif status == 404:
-            # The signature of the outage this script exists for.
-            report.fail(Failure.UNEXPECTED_404, f"{route} returned 404")
-        elif status >= 500:
-            report.fail(Failure.UNEXPECTED_5XX, f"{route} returned {status}")
-        elif status != 200:
-            report.fail(Failure.UNEXPECTED_5XX, f"{route} returned {status}")
-        elif expect_json:
-            try:
-                json.loads(body)
-                entry["json"] = True
-            except json.JSONDecodeError:
-                entry["json"] = False
-                # An HTML error page where JSON belongs is how a platform-level
-                # failure disguises itself as a working route.
-                report.fail(Failure.INVALID_JSON, f"{route} returned non-JSON")
-        report.routes.append(entry)
-        print(f"  {status}  {route}")
+        _read_route(base + route, expect_json=expect_json, report=report)
+
+
+def _display_title(raw: str) -> str:
+    # Same Markdown decorations removed by apps/web/lib/format.ts::displayTitle.
+    title = re.sub(r"\*\*(.+?)\*\*", r"\1", raw)
+    title = re.sub(r"__(.+?)__", r"\1", title)
+    title = re.sub(r"(^|\s)\*(?!\s)(.+?)\*(?=\s|$|[.,!?])", r"\1\2", title)
+    title = re.sub(r"`([^`]+)`", r"\1", title)
+    return " ".join(title.split())
+
+
+def check_market_journey(api: str, web: str, report: SmokeReport) -> None:
+    """Follow one catalogue result through its rendered market and cost pages."""
+    route = "/markets?mode=live&status=open&has_orderbook=true&limit=1"
+    catalog = _read_route(api + route, expect_json=True, report=report)
+    try:
+        row = catalog["data"][0]
+        market_id, title = row["id"], row["title"]
+        valid = (catalog["data_mode"] == "live" and row["provenance"] == "live"
+                 and type(market_id) is int and market_id > 0
+                 and isinstance(title, str) and title.strip())
+    except (KeyError, IndexError, TypeError):
+        valid = False
+    if not valid:
+        report.fail(Failure.SNAPSHOT_SEMANTICS, f"{route} returned no valid live market")
+        return
+    report.routes[-1]["market_id"] = market_id
+
+    expected_title = _display_title(title)
+    for side in (None, "yes", "no"):
+        cost_route = f"/cost/{market_id}?side={side}&size=10&mode=live"
+        api_route = cost_route if side else f"/markets/{market_id}"
+        web_route = cost_route if side else f"/market/{market_id}"
+        payload = _read_route(api + api_route, expect_json=True, report=report)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        market = data.get("market") if isinstance(data, dict) else None
+        if (not isinstance(market, dict) or type(market.get("id")) is not int
+                or market["id"] != market_id or market.get("title") != title
+                or payload.get("data_mode") != "live"):
+            report.fail(Failure.SNAPSHOT_SEMANTICS, f"{api_route} returned the wrong market or data mode")
+
+        priced = data.get("priced") if isinstance(data, dict) else None
+        if side and (type(priced) is not bool or (priced and data.get("side") != side)):
+            report.fail(Failure.SNAPSHOT_SEMANTICS, f"{api_route} returned an invalid priced state or side")
+
+        html = _read_route(web + web_route, expect_json=False, report=report)
+        if html is None:
+            continue
+        page = _PageText()
+        page.feed(html)
+        page.close()
+        headings = [" ".join(h.split()) for h in page.headings]
+        if expected_title not in headings or "Data temporarily unavailable" in page.parts:
+            report.fail(Failure.WEB_UNAVAILABLE, f"{web_route} did not render the selected market")
+        if side:
+            expected_og = f"{side.upper()} × 10 · {expected_title}"
+            if {" ".join(t.split()) for t in page.og_titles} != {expected_og}:
+                report.fail(Failure.DRIFT, f"{web_route} has the wrong market, side or size in og:title")
+            unpriced = "This contract cannot be priced" in page.parts
+            if type(priced) is bool and unpriced == priced:
+                report.fail(Failure.DRIFT, f"{web_route} disagrees with the API's priced state")
 
 
 def check_semantics(data: dict[str, Any] | None, report: SmokeReport) -> None:
@@ -274,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         check_routes(args.api, API_ROUTES, expect_json=True, report=report)
         print("Web routes:")
         check_routes(args.web, WEB_ROUTES, expect_json=False, report=report)
+        check_market_journey(args.api, args.web, report)
         _, data = _api_commit(args.api)
         check_semantics(data, report)
 

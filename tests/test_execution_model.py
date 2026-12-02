@@ -67,11 +67,11 @@ def published(tmp_path, monkeypatch):  # noqa: ANN001, ANN201
     return db, manifest
 
 
-def _outcome(event: str = "workflow_dispatch") -> RunOutcome:
+def _outcome(event: str = "workflow_dispatch", scope: str = "full") -> RunOutcome:
     return RunOutcome(
         run_id="t",
         scope=resolve_scope(
-            event_name=event, input_scope=None, input_market_limit=None, input_publish=None
+            event_name=event, input_scope=scope, input_market_limit=None, input_publish=None
         ),
     )
 
@@ -173,6 +173,11 @@ class TestDispositionNeverImpliesPersistence:
         outcome.candidate_disposition = CandidateDisposition.UPLOADED_FOR_PUBLISH
         outcome.publication_blockers = ["settle did not run"]
         assert outcome.publication_eligible is False
+
+    def test_a_smoke_candidate_cannot_be_publication_eligible(self) -> None:
+        outcome = _outcome(scope="smoke")
+        outcome.candidate_disposition = CandidateDisposition.UPLOADED_FOR_PUBLISH
+        assert not outcome.publication_eligible
 
 
 class TestTwoRunsShareAParentAndNothingElse:

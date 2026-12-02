@@ -1,4 +1,5 @@
 import Link from "next/link";
+import type { SystemInfo } from "@/lib/api";
 import { RISK_FLAG_EXPLANATIONS, humanizeFlag, num, utcTime } from "@/lib/format";
 import { withResearchMode } from "@/lib/research-mode";
 
@@ -231,29 +232,35 @@ export function Disclaimer({ text }: { text: string }) {
 export function SnapshotBanner({
   active,
   staleLiveData = false,
+  freshnessUnknown = false,
+  venueCoverage,
   latestQuoteAt,
   arbitrageScanAt,
 }: {
   active?: boolean;
   /** Computed by the server layout against the request time. */
   staleLiveData?: boolean;
+  freshnessUnknown?: boolean;
+  venueCoverage?: SystemInfo["venue_quote_coverage"];
   /** The single most recent observation in the database - NOT a capture time
       for the dataset. Most markets are older, some by weeks. */
   latestQuoteAt?: string | null;
   arbitrageScanAt?: string | null;
 }) {
-  if (!active && !staleLiveData) return null;
+  if (!active && !staleLiveData && !freshnessUnknown) return null;
   return (
     <div
       className="mb-4 rounded-[3px] border border-stale/50 border-l-2 border-l-stale bg-stale/10 px-4 py-3 text-sm"
       role="status"
     >
       <span className="font-semibold text-stale">
-        {active ? "Research snapshot." : "Recorded data is stale."}
+        {active ? "Historical research snapshot." : freshnessUnknown ? "Quote freshness unavailable." : "Recorded data is stale."}
       </span>{" "}
       <span className="text-ink">
         {active
-          ? "This hosted deployment serves frozen data, not a live scan. Orderbooks and model estimates are stale."
+          ? "Prices and model estimates reflect the saved observations. Check the venue for current prices."
+          : freshnessUnknown
+          ? "The latest quote time could not be verified. Check the venue for current prices."
           : "The pipeline can update, but its newest observed quote is already over 30 minutes old. Treat every research surface as historical until the pipeline is refreshed."}
         {process.env.NODE_ENV === "development" ? (
           <>
@@ -263,6 +270,8 @@ export function SnapshotBanner({
           </>
         ) : null}
       </span>
+      {" "}
+      <Link href="/system" className="underline text-ink">View system status</Link>
       {/* Previously one timestamp introduced as "quotes captured", which read as
           though every price was that fresh. On the deployed artefact that
           described 12 markets out of 1850. Both times are labelled for what they
@@ -283,6 +292,19 @@ export function SnapshotBanner({
           )}
           <span>Individual markets may have older quotes; each page shows its own.</span>
         </span>
+      )}
+      {active && venueCoverage && venueCoverage.length > 0 && (
+        <ul aria-label="Recorded venue ask quotes" className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-muted">
+          {venueCoverage.map((venue) => (
+            <li key={venue.platform}>
+              <strong className="font-medium text-ink">{venue.platform === "kalshi" ? "Kalshi" : "Polymarket"}</strong>
+              {" · "}
+              {venue.market_count > 0 && venue.latest_observed_at
+                ? `${venue.market_count.toLocaleString("en-US")} ${venue.market_count === 1 ? "market" : "markets"} with recorded asks · newest ${utcTime(venue.latest_observed_at)}`
+                : "No timestamped asks recorded"}
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );

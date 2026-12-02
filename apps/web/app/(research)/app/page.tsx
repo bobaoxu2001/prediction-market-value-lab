@@ -90,7 +90,7 @@ export default async function TodayPage({
         error?: string;
       }>;
       pipeline?: { scheduler_status?: string; public_serving_mode?: string } | null;
-    }>("/system"),
+    }>(`/system${qs({ mode })}`),
   ]);
   const snapshotAt = system?.data?.snapshot_mode
     ? (system?.data?.freshest_quote_observed_at ?? null)

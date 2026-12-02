@@ -287,7 +287,7 @@ class CostTruth:
 
 
 def _summary_cost_at_size(
-    market: NormalizedMarket, nominal: Decimal, size: Decimal
+    market: NormalizedMarket, nominal: Decimal, size: Decimal, valuation_at: datetime | None
 ) -> CostAtSize:
     """Cost stack when only a top-of-book price is known.
 
@@ -316,7 +316,7 @@ def _summary_cost_at_size(
         ),
         transfer_cost=transfer_cost_per_contract(market.platform, size),
         capital_cost=capital_cost_per_contract(
-            nominal, market.expected_resolution_time
+            nominal, market.expected_resolution_time, valuation_at=valuation_at
         ),
     )
     return CostAtSize(
@@ -333,12 +333,14 @@ def _summary_cost_at_size(
 
 
 def _book_cost_at_size(
-    market: NormalizedMarket, book: OrderBook, side: Side, size: Decimal
+    market: NormalizedMarket, book: OrderBook, side: Side, size: Decimal, valuation_at: datetime | None
 ) -> CostAtSize | None:
     quote = executable_quote(book, side, size)
     if quote is None or quote.filled_size <= ZERO:
         return None
-    breakdown = build_cost_breakdown(market, book, side, size, quote=quote)
+    breakdown = build_cost_breakdown(
+        market, book, side, size, quote=quote, valuation_at=valuation_at,
+    )
     if breakdown is None:
         return None
     nominal = book.best_ask(side)
@@ -422,6 +424,7 @@ def analyse_cost(
     summary_ask: Decimal | None = None,
     quote_observed_at: datetime | None = None,
     now: datetime | None = None,
+    valuation_at: datetime | None = None,
     ladder: tuple[Decimal, ...] = DEFAULT_LADDER,
 ) -> CostTruth | None:
     """Cost of entering ``side`` of ``market``, at one size and across a ladder.
@@ -435,6 +438,8 @@ def analyse_cost(
     Returns None only when there is no ask price from any source, which is the one
     case where nothing can honestly be said.
     """
+    # valuation_at anchors the historical capital charge. Quote staleness is an
+    # independent question about how old that observation is for today's reader.
     # `age_seconds` coerces the naive datetimes SQLite hands back to UTC. Doing the
     # subtraction here instead would raise on every row read from the database.
     raw_age = age_seconds(quote_observed_at, now=now)
@@ -462,9 +467,9 @@ def analyse_cost(
         if size <= ZERO:
             continue
         entry = (
-            _book_cost_at_size(market, book, side, size)  # type: ignore[arg-type]
+            _book_cost_at_size(market, book, side, size, valuation_at)  # type: ignore[arg-type]
             if has_book
-            else _summary_cost_at_size(market, nominal, size)
+            else _summary_cost_at_size(market, nominal, size, valuation_at)
         )
         if entry is not None:
             entries.append(entry)

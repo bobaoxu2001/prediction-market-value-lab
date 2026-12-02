@@ -370,6 +370,36 @@ class TestCostApiRouting:
 
         return TestClient(app)
 
+    def test_one_sided_book_and_summary_each_use_their_own_time(
+        self, client, clean_db, kalshi_market
+    ) -> None:
+        from pmvl_shared.timeutil import iso
+        from pmvl_markets.ingest.store import store_orderbooks, upsert_markets
+
+        key = f"kalshi:{kalshi_market.platform_market_id}"
+        ids = upsert_markets(clean_db, [kalshi_market])
+        observed = utcnow()
+        summary_time = observed - timedelta(hours=4)
+        book = make_book(yes_asks=[("0.34", "500")], observed_at=observed)
+        store_orderbooks(clean_db, {key: book}, ids)
+        summary = kalshi_market.model_copy(update={
+            "quote_observed_at": summary_time, "best_no_ask": D("0.65")
+        })
+        upsert_markets(clean_db, [summary])
+        clean_db.commit()
+
+        for side, source, time, stale in [
+            ("yes", "orderbook", observed, False),
+            ("no", "venue_summary", summary_time, True),
+        ]:
+            params = {"side": side, "size": "10"}
+            detail = client.get(f"/cost/{ids[key]}", params=params).json()["data"]
+            index = client.get("/cost", params=params).json()["data"][0]
+            for response in (detail, index):
+                assert response["quote_source"] == source
+                assert response["quote_observed_at"] == iso(time)
+                assert response["is_stale"] is stale
+
     def test_by_category_is_not_matched_as_a_market_id(self, client) -> None:  # noqa: ANN001
         response = client.get("/cost/by-category")
         assert response.status_code == 200, response.text
@@ -542,3 +572,51 @@ class TestSectorComparisonCaching:
 
         assert client.get("/cost/by-category", params={"size": "-5"}).status_code == 400
         assert cost_router._SECTOR_CACHE == {}
+
+
+def test_snapshot_cost_values_each_side_at_its_quote_but_reports_real_age(
+    clean_db, kalshi_market, monkeypatch
+):
+    from fastapi.testclient import TestClient
+    from pmvl_api.main import app
+    from pmvl_markets.db_models import OrderbookSnapshot, OrderbookLevel
+    from pmvl_markets.ingest.store import upsert_markets, store_orderbooks
+    from pmvl_markets.pricing.execution import capital_cost_per_contract
+
+    db, now = clean_db, utcnow()
+    observed = now - timedelta(days=180)
+    summary_time = observed - timedelta(days=10)
+    resolution = observed + timedelta(days=30)
+    market = kalshi_market.model_copy(update={"expected_resolution_time": resolution})
+    key = f"kalshi:{market.platform_market_id}"
+    ids = upsert_markets(db, [market])
+    store_orderbooks(db, {key: make_book(yes_asks=[("0.34", "500")], observed_at=observed)}, ids)
+    upsert_markets(db, [market.model_copy(update={
+        "quote_observed_at": summary_time, "best_no_ask": D("0.65")
+    })])
+    # Only the debug view may read this mixed-provenance newer child book.
+    synthetic = OrderbookSnapshot(market_id=ids[key], observed_at=now, provenance="demo")
+    db.add(synthetic)
+    db.flush()
+    db.add(OrderbookLevel(snapshot_id=synthetic.id, side="yes", is_ask=True,
+                          price=D("0.98"), size=D("100"), level_index=0))
+    db.commit()
+    client = TestClient(app)
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "1")
+    for side, price, start in (("yes", D("0.34"), observed), ("no", D("0.65"), summary_time)):
+        url = f"/cost/{ids[key]}"
+        params = {"side": side, "size": "10"}
+        row = client.get(url, params=params).json()["data"]
+        charge = capital_cost_per_contract(price, resolution, valuation_at=start)
+        assert charge > 0
+        assert row["is_stale"] and row["quote_age_seconds"] > 150 * 86400
+        entry = row["requested"]
+        assert Decimal(entry["measured_components"]["capital_cost"]) == charge
+        ladder = client.get(f"{url}/ladder", params=params).json()["data"]["ladder"]
+        assert all(Decimal(e["measured_components"]["capital_cost"]) == charge for e in ladder)
+        index = client.get("/cost", params=params).json()["data"][0]
+        assert Decimal(index["measured_cost"]) == Decimal(entry["measured_cost"])
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "0")
+    live = client.get(f"/cost/{ids[key]}?side=yes&size=10").json()["data"]
+    assert Decimal(live["requested"]["measured_components"]["capital_cost"]) == 0
+    assert live["is_stale"] and Decimal(live["nominal_price"]) == D("0.34")

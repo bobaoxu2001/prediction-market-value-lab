@@ -196,3 +196,23 @@ def test_snapshot_notice_does_not_claim_a_single_capture_time(
     assert "captured at build time" not in notice
     assert "no single capture time" in notice.lower()
     assert "snapshot_timing" in notice
+
+
+def test_system_counts_only_observed_venue_asks(timed_session):
+    from fastapi.testclient import TestClient
+    from pmvl_api.main import app
+
+    db, base, markets = timed_session
+    markets[0].best_yes_ask = 0.5
+    markets[1].best_no_ask = 0.4
+    markets[2].best_no_ask = 0.4
+    markets[2].quote_observed_at = None
+    markets[3].platform = Platform.POLYMARKET.value
+    markets[3].provenance = DataProvenance.DEMO.value
+    markets[3].best_yes_ask = 0.5
+    db.commit()
+    result = TestClient(app).get("/system").json()["data"]["venue_quote_coverage"]
+    assert result == [
+        {"platform": "kalshi", "market_count": 2, "latest_observed_at": (base + timedelta(days=8)).isoformat() + "Z"},
+        {"platform": "polymarket", "market_count": 0, "latest_observed_at": None},
+    ]
