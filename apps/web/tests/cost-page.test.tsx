@@ -63,3 +63,30 @@ describe("cost contract search", () => {
     expect(screen.getByText(/this table is a hosted snapshot/i)).toBeTruthy();
   });
 });
+
+describe("cost link previews", () => {
+  it("describes the selected side, size and dataset with the actual observation time", async () => {
+    const fetcher = vi.fn(async (_url: string) => ({
+      ok: true,
+      json: async () => ({
+        data: {
+          priced: true,
+          market: { title: "Archived contract", provenance: "demo" },
+          quote_observed_at: "2026-08-26T02:12:40Z",
+          depth_known: true,
+          requested: { nominal_price: "0.98", measured_cost: "0.9879", breakeven_probability: "0.9879", fully_filled: true },
+        },
+      }),
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    const { generateMetadata } = await import("@/app/(research)/cost/[id]/page");
+    const metadata = await generateMetadata({
+      params: Promise.resolve({ id: "46312" }),
+      searchParams: Promise.resolve({ side: "no", mode: "all", size: "100" }),
+    });
+    expect(fetcher.mock.calls[0][0]).toContain("side=no&mode=all");
+    expect(metadata.openGraph?.title).toBe("Synthetic demo · NO × 100 · Archived contract");
+    expect(metadata.description).toContain("Aug 26, 2026");
+    expect(metadata.description).toContain("98.8¢");
+  });
+});

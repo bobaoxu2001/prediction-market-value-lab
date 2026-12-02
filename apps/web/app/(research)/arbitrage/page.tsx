@@ -52,7 +52,7 @@ export default async function ArbitragePage({
   const system = await apiGet<{
     snapshot_mode?: boolean;
     freshest_quote_observed_at?: string | null;
-  }>("/system");
+  }>(`/system${qs({ mode })}`);
   const snapshotAt = system?.data?.snapshot_mode
     ? (system?.data?.freshest_quote_observed_at ?? null)
     : null;

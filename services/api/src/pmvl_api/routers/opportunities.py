@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, false, func, or_, select
 from sqlalchemy.orm import Session
 
-from pmvl_shared.enums import MarketStatus, RecommendationState, Side
-from pmvl_shared.timeutil import HORIZONS, Horizon, horizon_bounds, horizons_for, utcnow
+from pmvl_shared.enums import JobStatus, MarketStatus, RecommendationState, Side
+from pmvl_shared.timeutil import HORIZONS, Horizon, horizon_bounds, horizons_for
 
-from pmvl_markets.db_models import Market, ModelPrediction, Recommendation
+from pmvl_markets.db_models import JobRun, Market, ModelPrediction, Recommendation
 
 from ..deps import DataMode, DbDep, ModeDep, apply_provenance, envelope
+from ..snapshot_timing import horizon_reference_time
 
 router = APIRouter(prefix="/opportunities", tags=["opportunities"])
 
@@ -66,6 +68,73 @@ def _serialize(rec: Recommendation, market: Market | None) -> dict[str, Any]:
     }
 
 
+class _RankBatch(NamedTuple):
+    batch_id: str
+    generated_at: datetime
+    published_count: int | None = None
+
+
+def _latest_rank_batch(db: Session, mode: DataMode) -> _RankBatch | None:
+    """A completed live ranking may supersede all earlier rows by publishing zero."""
+    row_stmt = select(Recommendation.batch_id, Recommendation.created_at).order_by(
+        Recommendation.created_at.desc(), Recommendation.id.desc()
+    )
+    live = None
+    if mode is not DataMode.DEMO:
+        run = db.execute(
+            select(JobRun.finished_at, JobRun.details)
+            .where(JobRun.job_name == "rank", JobRun.status == JobStatus.SUCCESS.value,
+                   JobRun.finished_at.is_not(None))
+            .order_by(JobRun.finished_at.desc(), JobRun.id.desc()).limit(1)
+        ).first()
+        details = (run.details or {}) if run else {}
+        if details.get("batch_id"):
+            live = _RankBatch(
+                details["batch_id"], run.finished_at, details.get("recommendations_written")
+            )
+        else:
+            # Legacy snapshots may have only recommendation rows. Never select rows
+            # written by a running or failed first job as a completed publication.
+            legacy = apply_provenance(row_stmt, Recommendation.provenance, DataMode.LIVE)
+            if run:
+                legacy = legacy.where(Recommendation.created_at <= run.finished_at)
+            else:
+                first_attempt = db.scalar(
+                    select(func.min(JobRun.started_at)).where(JobRun.job_name == "rank")
+                )
+                if first_attempt is not None:
+                    legacy = legacy.where(Recommendation.created_at < first_attempt)
+            row = db.execute(legacy.limit(1)).first()
+            if row:
+                live = _RankBatch(row.batch_id, row.created_at)
+    if mode is DataMode.LIVE:
+        return live
+
+    # Synthetic batches are seeded independently of rank jobs. The debug "all"
+    # view still shows one latest batch, including a newer empty live one.
+    demo = db.execute(
+        apply_provenance(row_stmt, Recommendation.provenance, DataMode.DEMO).limit(1)
+    ).first()
+    if demo and (live is None or demo.created_at > live.generated_at):
+        return _RankBatch(demo.batch_id, demo.created_at)
+    return live
+
+
+def _batch_recommendations(
+    mode: DataMode, batch: _RankBatch | None, *, include_inactive: bool = False
+) -> Select:
+    stmt = apply_provenance(
+        select(Recommendation).where(Recommendation.batch_id == (batch.batch_id if batch else None)),
+        Recommendation.provenance,
+        mode,
+    )
+    if not include_inactive:
+        stmt = stmt.where(Recommendation.state.in_((
+            RecommendationState.STILL_ACTIONABLE.value, RecommendationState.EDGE_REDUCED.value,
+        )))
+    return stmt
+
+
 @router.get("")
 def list_opportunities(
     horizon: str = Query("24h", pattern="^(24h|7d|30d)$"),
@@ -92,45 +161,17 @@ def list_opportunities(
     Only markets whose fair probability rests on an *independent* prior can appear
     here; see ``/opportunities/watchlist`` for those that do not qualify.
     """
-    latest_batch = db.scalar(
-        apply_provenance(
-            select(Recommendation.batch_id).order_by(Recommendation.created_at.desc()),
-            Recommendation.provenance,
-            mode,
-        ).limit(1)
-    )
-    if not latest_batch:
+    batch = _latest_rank_batch(db, mode)
+    if batch is None:
         return envelope(
-            [], mode,
-            horizon=horizon,
-            batch_id=None,
-            empty_reason=(
-                "No recommendations have been published yet. Run `make ingest` then "
-                "`make rank`. An empty list is also a legitimate outcome: the ranking "
-                "gate requires a conservative net EV above the configured threshold "
-                "against an independent prior, and efficiently-priced markets "
-                "routinely produce nothing."
-            ),
+            [], mode, horizon=horizon, batch_id=None, generated_at=None, count=0,
+            empty_reason="No completed ranking is available in this data mode.",
         )
-
     stmt = (
-        select(Recommendation)
-        .where(
-            Recommendation.batch_id == latest_batch,
-            Recommendation.horizon == horizon,
-        )
-        .order_by(Recommendation.rank)
+        _batch_recommendations(mode, batch, include_inactive=include_inactive)
+        .where(Recommendation.horizon == horizon)
+        .order_by(Recommendation.rank, Recommendation.id)
     )
-    stmt = apply_provenance(stmt, Recommendation.provenance, mode)
-    if not include_inactive:
-        stmt = stmt.where(
-            Recommendation.state.in_(
-                (
-                    RecommendationState.STILL_ACTIONABLE.value,
-                    RecommendationState.EDGE_REDUCED.value,
-                )
-            )
-        )
     if side is not None:
         stmt = stmt.where(Recommendation.side == side.value)
     if min_liquidity is not None:
@@ -157,12 +198,16 @@ def list_opportunities(
         if len(rows) >= limit:
             break
 
+    empty_reason = None
+    if not rows:
+        empty_reason = (
+            "The completed ranking published no recommendations across any horizon."
+            if batch.published_count == 0 else
+            "No recommendations from this batch match the selected horizon and filters."
+        )
     return envelope(
-        rows, mode,
-        horizon=horizon,
-        batch_id=latest_batch,
-        count=len(rows),
-        generated_at=recs[0].created_at if recs else None,
+        rows, mode, horizon=horizon, batch_id=batch.batch_id, count=len(rows),
+        generated_at=batch.generated_at, empty_reason=empty_reason,
     )
 
 
@@ -179,32 +224,19 @@ def summary(
     advertising opportunities next to an empty page - the tab count must mean the
     same thing as the list beneath it.
     """
-    latest_batch = db.scalar(
-        apply_provenance(
-            select(Recommendation.batch_id).order_by(Recommendation.created_at.desc()),
-            Recommendation.provenance,
-            mode,
-        ).limit(1)
-    )
+    batch = _latest_rank_batch(db, mode)
     counts = {h: 0 for h in HORIZONS}
-    if latest_batch:
-        stmt = apply_provenance(
-            select(Recommendation).where(Recommendation.batch_id == latest_batch),
-            Recommendation.provenance,
-            mode,
+    if batch:
+        stmt = (
+            _batch_recommendations(mode, batch, include_inactive=include_inactive)
+            .with_only_columns(Recommendation.horizon, func.count())
+            .group_by(Recommendation.horizon)
         )
-        if not include_inactive:
-            stmt = stmt.where(
-                Recommendation.state.in_(
-                    (
-                        RecommendationState.STILL_ACTIONABLE.value,
-                        RecommendationState.EDGE_REDUCED.value,
-                    )
-                )
-            )
-        for rec in db.scalars(stmt):
-            counts[rec.horizon] = counts.get(rec.horizon, 0) + 1
-    return envelope(counts, mode, batch_id=latest_batch)
+        counts.update(db.execute(stmt).all())
+    return envelope(
+        counts, mode, batch_id=batch.batch_id if batch else None,
+        generated_at=batch.generated_at if batch else None,
+    )
 
 
 @router.get("/funnel")
@@ -219,7 +251,7 @@ def funnel(
     that reads as an excuse. The counts are the actual evidence: they show the system
     looked at everything and declined on stated grounds, which is the point of it.
     """
-    now = utcnow()
+    now = horizon_reference_time(db, mode)
 
     scanned = db.scalar(
         apply_provenance(
@@ -238,29 +270,26 @@ def funnel(
     )
     in_horizon = [
         m for m in open_markets
-        if horizons_for(m.expected_resolution_time, now=now)[:1] == (horizon,)
+        if now is not None and horizons_for(m.expected_resolution_time, now=now)[:1] == (horizon,)
     ]
     with_book = [m for m in in_horizon if m.orderbook_depth_usd is not None]
 
     market_ids = {m.id for m in with_book}
     predictions = {}
     if market_ids:
-        latest = (
+        latest_at = apply_provenance(
             select(
                 ModelPrediction.market_id,
                 func.max(ModelPrediction.created_at).label("latest_at"),
-            )
-            .where(ModelPrediction.market_id.in_(market_ids))
-            .group_by(ModelPrediction.market_id)
-            .subquery()
+            ).where(ModelPrediction.market_id.in_(market_ids)),
+            ModelPrediction.provenance, mode,
+        ).group_by(ModelPrediction.market_id).subquery()
+        latest_rows = select(ModelPrediction).join(
+            latest_at,
+            (ModelPrediction.market_id == latest_at.c.market_id)
+            & (ModelPrediction.created_at == latest_at.c.latest_at),
         )
-        for prediction in db.scalars(
-            select(ModelPrediction).join(
-                latest,
-                (ModelPrediction.market_id == latest.c.market_id)
-                & (ModelPrediction.created_at == latest.c.latest_at),
-            )
-        ):
+        for prediction in db.scalars(apply_provenance(latest_rows, ModelPrediction.provenance, mode)):
             # Two predictions can share a created_at and the join then returns
             # both; the highest id is the later write within that instant.
             current = predictions.get(prediction.market_id)
@@ -273,14 +302,11 @@ def funnel(
     scored = [m for m in with_book if m.id in predictions]
     independent = [m for m in scored if predictions[m.id].has_independent_prior]
 
+    batch = _latest_rank_batch(db, mode)
     recommended = db.scalar(
-        apply_provenance(
-            select(func.count())
-            .select_from(Recommendation)
-            .where(Recommendation.horizon == horizon),
-            Recommendation.provenance,
-            mode,
-        )
+        _batch_recommendations(mode, batch)
+        .where(Recommendation.horizon == horizon)
+        .with_only_columns(func.count(), maintain_column_froms=True)
     ) or 0
 
     stages = [
@@ -298,21 +324,24 @@ def funnel(
          "note": "fees, slippage, transfer and capital cost deducted"},
     ]
 
+    if batch is None:
+        conclusion = "No completed ranking is available in this data mode."
+    elif recommended == 0:
+        conclusion = "The latest ranking has no active recommendations in this horizon."
+    else:
+        noun = "recommendation" if recommended == 1 else "recommendations"
+        conclusion = f"The latest ranking has {recommended} active {noun} in this horizon."
     return envelope(
-        stages, mode,
-        horizon=horizon,
-        recommended=recommended,
-        conclusion=(
-            "No actionable opportunities right now."
-            if recommended == 0
-            else f"{recommended} opportunit{'y' if recommended == 1 else 'ies'} cleared every filter."
-        ),
+        stages, mode, horizon=horizon, recommended=recommended, conclusion=conclusion,
+        batch_id=batch.batch_id if batch else None,
+        generated_at=batch.generated_at if batch else None,
     )
 
 
-def _current_market_predictions(mode: DataMode, horizon: Horizon) -> Select:
+def _current_market_predictions(mode: DataMode, horizon: Horizon, now: datetime | None) -> Select:
     """Join each open market to its latest prediction visible in this data mode."""
-    now = utcnow()
+    if now is None:
+        return select(Market, ModelPrediction).join(ModelPrediction).where(false())
     start, end = horizon_bounds(horizon, now=now)
     # Choose the current row before checking its independence. A newer model can
     # withdraw its estimate, including in two writes with the same timestamp.
@@ -356,7 +385,7 @@ def watchlist(
     coverage gap is visible, but they are never presented as opportunities.
     """
     stmt = (
-        _current_market_predictions(mode, horizon)
+        _current_market_predictions(mode, horizon, horizon_reference_time(db, mode))
         .where(ModelPrediction.has_independent_prior.is_(False))
         .order_by(ModelPrediction.created_at.desc(), ModelPrediction.id.desc())
         .limit(limit)
@@ -426,7 +455,7 @@ def disagreements(
     which one is wrong. A large divergence usually means the model is missing
     something the market knows.
     """
-    stmt = _current_market_predictions(mode, horizon).where(
+    stmt = _current_market_predictions(mode, horizon, horizon_reference_time(db, mode)).where(
         ModelPrediction.has_independent_prior.is_(True),
         # Historical predictions may have an independence flag without a saved
         # independent probability. The blended estimate cannot stand in for it.

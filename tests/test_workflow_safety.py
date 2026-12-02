@@ -135,6 +135,22 @@ def ci() -> dict:
     return _load("ci.yml")
 
 
+def test_full_rehearsal_only_uploads_a_report_from_opted_in_branches() -> None:
+    workflow = _load("rehearse-snapshot.yml")
+    assert workflow["triggers"] == {"push": {"branches": ["maintenance/rehearse-snapshot-*"]}}
+    assert workflow["permissions"] == {"contents": "read"}
+    job, = workflow["jobs"].values()
+    assert "permissions" not in job
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+    commands = "\n".join(s.get("run", "") for s in job["steps"])
+    assert "--rehearse-full" in commands
+    assert all(arg not in commands for arg in ("--candidate-out", "--publish", "--event"))
+    upload, = [s for s in job["steps"] if "upload-artifact" in s.get("uses", "")]
+    assert upload["with"]["path"] == "${{ runner.temp }}/rehearsal-report.json"
+    assert "secrets." not in (WORKFLOWS / "rehearse-snapshot.yml").read_text()
+
+
 class TestPermissionsMatrix:
     def test_the_workflow_default_is_read_only(self, pipeline: dict) -> None:
         assert pipeline["permissions"] == {"contents": "read"}
@@ -181,6 +197,7 @@ class TestPublishEligibility:
 
     def test_it_requires_the_explicit_input(self, condition: str) -> None:
         assert "inputs.publish == true" in condition
+        assert "inputs.scope == 'full'" in condition
 
     def test_it_requires_the_repository_variable(self, condition: str) -> None:
         """Neither a mistaken checkbox nor a forgotten variable may publish alone."""
@@ -666,6 +683,7 @@ def _context(
     schedule_enabled: str = "",
     publish_enabled: str = "",
     publish_input: bool = False,
+    scope: str = "full",
     ref: str = "refs/heads/main",
     research_result: str = "success",
     eligible: str = "true",
@@ -675,6 +693,7 @@ def _context(
         "vars.PMVL_SCHEDULE_ENABLED": schedule_enabled,
         "vars.PMVL_SCHEDULE_PUBLISH_ENABLED": publish_enabled,
         "inputs.publish": publish_input,
+        "inputs.scope": scope,
         "github.ref": ref,
         "needs.research.result": research_result,
         "needs.research.outputs.publication_eligible": eligible,
@@ -726,6 +745,10 @@ class TestGatingEvaluatedNotJustInspected:
             "dispatch publish, candidate invalid": _context(
                 "workflow_dispatch", publish_enabled="true", publish_input=True,
                 eligible="false",
+            ),
+            "dispatch publish, smoke scope": _context(
+                "workflow_dispatch", publish_enabled="true", publish_input=True,
+                scope="smoke",
             ),
             "dispatch publish, research failed": _context(
                 "workflow_dispatch", publish_enabled="true", publish_input=True,

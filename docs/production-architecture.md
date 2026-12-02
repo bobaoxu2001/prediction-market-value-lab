@@ -10,7 +10,7 @@ human step is the decision to publish.
 ```
 ┌──────────────────────── GitHub Actions (public repo) ────────────────────┐
 │                                                                          │
-│  schedule: hourly (cron 17 * * * *)  ──►  research job (contents: read)  │
+│  schedule: hourly (cron 23 * * * *)  ──►  research job (contents: read)  │
 │    runs the full pipeline script: ingest -> rank -> arbitrage ->         │
 │    snapshot -> settle -> backtest, against public venue endpoints,       │
 │    seeded from the parent snapshot                                        │

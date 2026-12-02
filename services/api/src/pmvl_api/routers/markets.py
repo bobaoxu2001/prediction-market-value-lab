@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.orm import Session
 
 from pmvl_shared.enums import (
@@ -15,7 +16,7 @@ from pmvl_shared.enums import (
     availability_for,
 )
 from pmvl_shared.money import ZERO
-from pmvl_shared.timeutil import horizon_bounds, horizons_for, utcnow
+from pmvl_shared.timeutil import horizon_bounds, horizon_for
 
 from pmvl_markets.db_models import (
     EvidenceItem,
@@ -32,6 +33,7 @@ from pmvl_markets.db_models import (
 
 from ..deps import DataMode, DbDep, ModeDep, apply_provenance, envelope
 from ..quotes import bulk_coherent_quotes, coherent_quote
+from ..snapshot_timing import horizon_reference_time
 
 #: Candidate window when ordering by a quote-derived value.
 QUOTE_SORT_WINDOW = 400
@@ -70,8 +72,7 @@ def _venue_availability(market: Market) -> list[dict[str, Any]]:
     return rows
 
 
-def _market_row(market: Market, quote=None) -> dict[str, Any]:  # noqa: ANN001
-    horizons = horizons_for(market.expected_resolution_time)
+def _market_row(market: Market, quote, as_of: datetime | None) -> dict[str, Any]:  # noqa: ANN001
     return {
         "id": market.id,
         "platform": market.platform,
@@ -114,7 +115,7 @@ def _market_row(market: Market, quote=None) -> dict[str, Any]:  # noqa: ANN001
         "fee_rate": market.fee_rate,
         "close_time": market.close_time,
         "expected_resolution_time": market.expected_resolution_time,
-        "horizon": horizons[0] if horizons else None,
+        "horizon": horizon_for(market.expected_resolution_time, now=as_of) if as_of else None,
         "quote_observed_at": (
             quote.observed_at if quote else market.quote_observed_at
         ),
@@ -149,6 +150,7 @@ def _apply_market_filters(  # noqa: ANN001, ANN201
     horizon: str | None,
     min_volume: Decimal | None,
     has_orderbook: bool,
+    as_of: datetime | None,
 ):
     """Apply every SQL-level market filter to data and count queries alike.
 
@@ -173,7 +175,9 @@ def _apply_market_filters(  # noqa: ANN001, ANN201
     if status:
         stmt = stmt.where(Market.status == status)
     if horizon:
-        start, end = horizon_bounds(horizon, now=utcnow())
+        if as_of is None:
+            return stmt.where(false())
+        start, end = horizon_bounds(horizon, now=as_of)
         stmt = stmt.where(
             Market.expected_resolution_time > start,
             Market.expected_resolution_time <= end,
@@ -200,7 +204,9 @@ def list_markets(
     db: Session = DbDep,
     mode: DataMode = ModeDep,
 ) -> dict[str, Any]:
+    as_of = horizon_reference_time(db, mode)
     filter_args = {
+        "as_of": as_of,
         "mode": mode,
         "q": q,
         "platform": platform,
@@ -244,7 +250,7 @@ def list_markets(
     window = QUOTE_SORT_WINDOW if quote_sorted else limit
     rows = list(db.scalars(stmt.offset(0 if quote_sorted else offset).limit(window)))
     quotes = bulk_coherent_quotes(db, rows, mode.provenances)
-    out = [_market_row(market, quotes.get(market.id)) for market in rows]
+    out = [_market_row(market, quotes.get(market.id), as_of) for market in rows]
 
     sort_note = None
     ranked_total = None
@@ -530,7 +536,7 @@ def market_detail(
     return envelope(
         {
             "market": {
-                **_market_row(market, quote),
+                **_market_row(market, quote, horizon_reference_time(db, mode)),
                 "description": market.description,
                 "settlement_source": market.settlement_source,
                 "settlement_rules_raw": market.settlement_rules_raw,

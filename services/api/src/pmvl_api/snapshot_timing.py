@@ -45,6 +45,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from pmvl_markets.db_models import JobRun, Market
+from pmvl_shared.config import get_settings
+from pmvl_shared.enums import DataProvenance
+
+from .deps import DataMode
+from pmvl_shared.timeutil import ensure_utc, utcnow
 
 #: Explicitly unavailable, with the reason. Reported so a reader can tell "not
 #: recorded" apart from "recorded as null", which look identical in JSON.
@@ -78,42 +83,41 @@ def _job_times(session: Session, job_name: str) -> tuple[datetime | None, dateti
     return (row.started_at, row.finished_at) if row else (None, None)
 
 
-def _median_quote_observed_at(session: Session) -> datetime | None:
-    """Median of ``markets.quote_observed_at``.
-
-    The median rather than the mean: quote ages are heavily skewed by a long
-    tail of markets last seen weeks ago, and a mean would be dragged into a
-    region where no actual observation sits.
-    """
-    total = session.scalar(
-        select(func.count()).select_from(Market).where(Market.quote_observed_at.is_not(None))
-    )
-    if not total:
-        return None
-    return session.scalar(
-        select(Market.quote_observed_at)
-        .where(Market.quote_observed_at.is_not(None))
-        .order_by(Market.quote_observed_at)
-        .offset(total // 2)
-        .limit(1)
-    )
+def _quote_times(mode: DataMode):
+    # Fixture rows replay recorded data. They are useful in research views but
+    # cannot establish when production last observed a real venue.
+    stmt = select(Market.quote_observed_at).where(Market.quote_observed_at.is_not(None))
+    if mode is DataMode.LIVE:
+        stmt = stmt.where(Market.provenance == DataProvenance.LIVE.value)
+    elif mode is DataMode.DEMO:
+        stmt = stmt.where(Market.provenance == DataProvenance.DEMO.value)
+    return stmt
 
 
-def snapshot_timing(session: Session) -> dict[str, Any]:
+def horizon_reference_time(session: Session, mode: DataMode = DataMode.LIVE) -> datetime | None:
+    """Anchor frozen horizons to the freshest quote visible in that data mode."""
+    if not get_settings().snapshot_mode:
+        return utcnow()
+    latest = session.scalar(_quote_times(mode).with_only_columns(func.max(Market.quote_observed_at)))
+    return ensure_utc(latest)
+
+
+def snapshot_timing(session: Session, mode: DataMode = DataMode.LIVE) -> dict[str, Any]:
     """Every distinct time in the snapshot, each under its own name."""
     ingest_started, ingest_finished = _job_times(session, "ingest")
     arbitrage_started, _ = _job_times(session, "arbitrage")
-
-    quote_filter = Market.quote_observed_at.is_not(None)
-    freshest = session.scalar(select(func.max(Market.quote_observed_at)).where(quote_filter))
-    oldest = session.scalar(select(func.min(Market.quote_observed_at)).where(quote_filter))
+    times = _quote_times(mode)
+    oldest, freshest, total = session.execute(times.with_only_columns(
+        func.min(Market.quote_observed_at), func.max(Market.quote_observed_at), func.count(Market.id),
+    )).one()
+    median = session.scalar(times.order_by(Market.quote_observed_at).offset(total // 2).limit(1)) if total else None
 
     return {
         "market_ingest_started_at": ingest_started,
         "market_ingest_finished_at": ingest_finished,
         "freshest_quote_observed_at": freshest,
         "oldest_quote_observed_at": oldest,
-        "median_quote_observed_at": _median_quote_observed_at(session),
+        "median_quote_observed_at": median,
         "arbitrage_scan_at": arbitrage_started,
         "snapshot_artifact_built_at": None,
         "deployment_created_at": None,

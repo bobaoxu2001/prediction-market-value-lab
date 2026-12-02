@@ -122,3 +122,71 @@ class TestBlockedCandidateReporting:
             "candidate not built" in blocker
             for blocker in payload["publication_blockers"]
         )
+
+
+@pytest.mark.parametrize(("event", "scope", "both_venues"), [
+    ("workflow_dispatch", "smoke", False),
+    ("workflow_dispatch", "full", False),
+    ("push", "full", False),
+    ("push", "full", True),
+])
+def test_candidate_evidence_and_rehearsal_disposition(
+    event, scope, both_venues, tmp_path, monkeypatch, kalshi_market, polymarket_market, book_factory
+) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from pmvl_markets.ingest.store import store_orderbooks, upsert_markets
+    from pmvl_shared.db.base import Base
+    from pmvl_shared.timeutil import parse_ts
+
+    candidate = tmp_path / "candidate.db"
+    report = tmp_path / "report.json"
+    destination = tmp_path / "handoff"
+    monkeypatch.setattr(pipeline, "ROOT", tmp_path)
+    (tmp_path / "data").mkdir()
+    engine = create_engine(f"sqlite:///{candidate}")
+    Base.metadata.create_all(engine)
+
+    async def collect(scope, outcome):
+        with Session(engine) as db:
+            markets = [kalshi_market, polymarket_market] if both_venues else [kalshi_market]
+            ids = upsert_markets(db, markets)
+            for market in markets:
+                book = book_factory(market.platform, market.platform_market_id, yes_asks=[("0.42", "100")])
+                key = f"{market.platform.value}:{market.platform_market_id}"
+                store_orderbooks(db, {key: book}, ids, max_levels=25)
+            db.commit()
+        outcome.statuses.update({spec.name: pipeline.JobStatus.SUCCESS for spec in PIPELINE})
+
+    monkeypatch.setattr(pipeline, "initialise_operational_db", lambda *_: candidate)
+    monkeypatch.setattr(pipeline, "_bind_database", lambda *_: {})
+    monkeypatch.setattr(pipeline, "migrate", lambda *_: None)
+    monkeypatch.setattr(pipeline, "run_jobs", collect)
+    monkeypatch.setattr(pipeline, "build_and_validate_candidate", lambda *_: candidate)
+    try:
+        args = ["--event", event, "--report", str(report)]
+        if event == "push":
+            args.append("--rehearse-full")
+        else:
+            args += ["--scope", scope, "--candidate-out", str(destination), "--work-dir", str(tmp_path)]
+        result = pipeline.main(args)
+    finally:
+        engine.dispose()
+
+    payload = json.loads(report.read_text())
+    assert payload["scope_kind"] == scope
+    assert payload["event"] == event
+    assert payload["rehearsal"] == (event == "push")
+    assert parse_ts(payload["run_started_at"]) <= parse_ts(payload["run_finished_at"])
+    assert not destination.exists()
+    assert not payload["publication_eligible"]
+    if scope == "full":
+        assert payload["publication_quote_evidence"]["kalshi"]["market_count"] == 1
+        assert payload["publication_quote_evidence"]["polymarket"]["market_count"] == int(both_venues)
+    if not both_venues and scope == "full":
+        assert result == 1
+        assert "polymarket" in payload["candidate_failure"]
+    else:
+        assert result == 0
+        assert payload["candidate_disposition"] == CandidateDisposition.DISCARDED

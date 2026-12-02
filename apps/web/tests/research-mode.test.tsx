@@ -3,7 +3,7 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ModeNav } from "@/components/mode-nav";
+import { ModeNav, ModeSwitch } from "@/components/mode-nav";
 import { MarketLink } from "@/components/ui";
 import {
   normalizeResearchMode,
@@ -11,6 +11,12 @@ import {
 } from "@/lib/research-mode";
 
 const navigation = vi.hoisted(() => ({ pathname: "/markets", search: "" }));
+
+it("keeps the research switch neutral when deployment mode is unknown", () => {
+  const { container } = render(<ModeSwitch snapshot={null} />);
+  expect(container.textContent).toContain("Research");
+  expect(container.textContent).not.toMatch(/live|snapshot/i);
+});
 
 vi.mock("next/navigation", () => ({
   usePathname: () => navigation.pathname,
@@ -135,6 +141,9 @@ describe("research mode URLs", () => {
 
     const demo = render(
       await MarketsPage({ searchParams: Promise.resolve({ mode: "demo" }) }),
+    );
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toContainEqual(
+      expect.stringContaining("/system?mode=demo"),
     );
     const demoMarketLinks = [
       ...demo.container.querySelectorAll('a[href^="/market/42"]'),

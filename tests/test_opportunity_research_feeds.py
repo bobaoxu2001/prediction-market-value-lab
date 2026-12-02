@@ -106,3 +106,72 @@ def test_disagreement_uses_independent_point_and_interval_and_skips_legacy_rows(
     assert first["direction"] == "model_lower"
     assert Decimal(first["spread"]) == Decimal("0.02")
     assert second["model_low"] is None and second["model_high"] is None
+
+
+def test_frozen_horizons_use_the_displayed_snapshot_time(clean_db, monkeypatch):
+    from datetime import datetime, timezone
+
+    anchor = datetime(2026, 8, 26, 2, 12, tzinfo=timezone.utc)
+    short = _market(clean_db, "archived-short", quote_observed_at=anchor)
+    short.expected_resolution_time = anchor + timedelta(hours=24)
+    week = _market(clean_db, "archived-week", quote_observed_at=anchor - timedelta(hours=2))
+    week.expected_resolution_time = anchor + timedelta(hours=25)
+    short.event_occurrence_time = anchor + timedelta(hours=12)
+    _predict(clean_db, short, None, at=anchor)
+    _predict(clean_db, week, "0.85", at=anchor)
+    clean_db.commit()
+    client = TestClient(app)
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "1")
+
+    result = client.get("/markets?horizon=24h").json()
+    assert result["total"] == 1
+    assert [(r["platform_market_id"], r["horizon"]) for r in result["data"]] == [("archived-short", "24h")]
+    assert client.get(f"/markets/{week.id}").json()["data"]["market"]["horizon"] == "7d"
+    assert client.get(f"/cost/{short.id}").json()["data"]["market"]["horizon"] == "24h"
+    assert client.get("/opportunities/funnel?horizon=24h").json()["data"][1]["count"] == 1
+    assert _tickers(client, "/opportunities/watchlist?horizon=24h") == ["archived-short"]
+    assert _tickers(client, "/opportunities/disagreements?horizon=7d") == ["archived-week"]
+
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "0")
+    monkeypatch.setattr("pmvl_api.snapshot_timing.utcnow", lambda: anchor + timedelta(days=90))
+    assert client.get("/markets?horizon=24h").json()["total"] == 0
+    assert _tickers(client, "/opportunities/watchlist?horizon=24h") == []
+
+
+def test_snapshot_without_an_observation_has_no_resolvable_horizon(clean_db, monkeypatch):
+    market = _market(clean_db, "undated")
+    _predict(clean_db, market, "0.85")
+    clean_db.commit()
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "1")
+    client = TestClient(app)
+    assert client.get("/markets").json()["data"][0]["horizon"] is None
+    assert client.get("/markets?horizon=24h").json()["total"] == 0
+    assert _tickers(client, "/opportunities/disagreements?horizon=24h") == []
+
+
+def test_live_horizon_and_displayed_quote_time_cannot_be_advanced_by_replayed_or_demo_rows(
+    clean_db, monkeypatch
+):
+    from pmvl_shared.timeutil import iso
+
+    anchor = utcnow() - timedelta(days=200)
+    live = _market(clean_db, "captured", quote_observed_at=anchor)
+    live.expected_resolution_time = anchor + timedelta(hours=12)
+    demo_date = anchor + timedelta(days=20)
+    demo = _market(clean_db, "simulated", provenance="demo", quote_observed_at=demo_date)
+    demo.expected_resolution_time = demo_date + timedelta(hours=12)
+    fixture = _market(clean_db, "replayed", provenance="fixture",
+                      quote_observed_at=anchor + timedelta(days=10))
+    _predict(clean_db, live, None, at=anchor)
+    _predict(clean_db, demo, None, at=demo_date)
+    clean_db.commit()
+    client = TestClient(app)
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "1")
+    for mode, date, ticker in (("live", anchor, "captured"), ("demo", demo_date, "simulated")):
+        system = client.get(f"/system?mode={mode}").json()["data"]
+        assert system["freshest_quote_observed_at"] == iso(date)
+        timing = system["snapshot_timing"]
+        assert timing["oldest_quote_observed_at"] == timing["median_quote_observed_at"] == iso(date)
+        assert _tickers(client, f"/opportunities/watchlist?mode={mode}") == [ticker]
+        assert _tickers(client, f"/markets?horizon=24h&mode={mode}") == [ticker]
+    assert client.get("/system?mode=all").json()["data"]["freshest_quote_observed_at"] == iso(demo_date)

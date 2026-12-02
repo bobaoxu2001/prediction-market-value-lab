@@ -40,6 +40,12 @@ from run_automated_snapshot_pipeline import (  # noqa: E402
 
 
 class TestScopeResolution:
+    @pytest.mark.parametrize("event,publish", [("pull_request", None), ("workflow_dispatch", None), ("push", "true")])
+    def test_rehearsals_reject_other_events_and_publication(self, event, publish) -> None:
+        with pytest.raises(PipelineError, match="read-only push"):
+            resolve_scope(event_name=event, input_scope=None, input_market_limit=None,
+                          input_publish=publish, rehearse_full=True)
+
     def test_a_scheduled_run_scans_the_full_universe(self) -> None:
         """The bug: `inputs.market_limit || '50'` on an event with no inputs.
 
@@ -111,6 +117,13 @@ class TestScopeResolution:
 
 
 class TestPublicationAuthority:
+    def test_a_smoke_run_cannot_publish_locally(self) -> None:
+        with pytest.raises(PipelineError, match="requires a full refresh"):
+            resolve_scope(
+                event_name="workflow_dispatch", input_scope="smoke",
+                input_market_limit=None, input_publish="true",
+            )
+
     @pytest.mark.parametrize("event", ["schedule", "pull_request"])
     def test_only_a_manual_dispatch_may_publish(self, event: str) -> None:
         """Publication is a lower-frequency, explicitly authorised act. A research

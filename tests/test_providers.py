@@ -7,7 +7,9 @@ network. No test here makes an HTTP request.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -38,6 +40,53 @@ def kalshi() -> KalshiProvider:
 @pytest.fixture()
 def polymarket() -> PolymarketProvider:
     return PolymarketProvider()
+
+
+@pytest.mark.parametrize("targeted", [False, True], ids=["all-markets", "one-series"])
+async def test_kalshi_open_discovery_pages_until_eligible_markets(kalshi, monkeypatch, targeted):
+    start = datetime(2026, 7, 24, 6, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    monkeypatch.setattr("pmvl_markets.providers.kalshi.utcnow", lambda: start)
+    first, second, _ = load_fixture("kalshi_markets.json")["markets"]
+    assert first["close_time"] == end.isoformat().replace("+00:00", "Z")
+
+    pages = {
+        None: ([dict(first, close_time=(end + timedelta(seconds=1)).isoformat()),
+                dict(second, status="closed")], "next1"),
+        "next1": ([dict(first, status="initialized"),
+                   dict(second, mve_collection_ticker="KXMV")], "next2"),
+        "next2": ([dict(first, close_time=start.isoformat()), first], "next3"),
+        "next3": ([first, second], "not-needed"),
+    }
+    requested = []
+
+    async def get_json(path, *, params, use_cache):
+        assert path == "/markets"
+        assert params["mve_filter"] == "exclude"
+        assert "status" not in params  # Kalshi rejects open + close-time bounds.
+        assert params["min_close_ts"] == int(start.timestamp())
+        assert int(end.timestamp()) <= params["max_close_ts"] <= int(end.timestamp()) + 1
+        assert params.get("series_ticker") == ("KXBTCD" if targeted else None)
+        cursor = params.get("cursor")
+        requested.append(cursor)
+        rows, next_cursor = pages[cursor]
+        return {"markets": rows, "cursor": next_cursor}
+
+    monkeypatch.setattr(kalshi._client, "get_json", get_json)
+    if targeted:
+        markets = await kalshi.list_modellable_markets(series=["KXBTCD"], per_series_limit=2, max_close_days=1)
+    else:
+        markets = await kalshi.list_active_markets(limit=2, max_close_days=1)
+    assert [market.platform_market_id for market in markets] == [first["ticker"], second["ticker"]]
+    assert requested == [None, "next1", "next2", "next3"]
+
+
+async def test_kalshi_discovery_stops_on_repeated_cursor_with_no_eligible_rows(kalshi, monkeypatch):
+    row = dict(load_fixture("kalshi_markets.json")["markets"][0], status="closed")
+    client = AsyncMock(return_value={"markets": [row], "cursor": "repeated"})
+    monkeypatch.setattr(kalshi._client, "get_json", client)
+    assert await kalshi.list_active_markets(limit=1) == []
+    assert client.await_count == 2
 
 
 class TestKalshiFixedPoint:

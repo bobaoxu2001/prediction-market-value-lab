@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: "smoke (capped) or full (entire market universe)"
+        description: "smoke (capped) or full (configured discovery and quote budgets)"
         type: choice
         options: [smoke, full]
         default: smoke
@@ -30,7 +30,7 @@ on:
   schedule:
     # Research refresh only. This can never publish: the publish job requires
     # workflow_dispatch.
-    - cron: "17 * * * *"
+    - cron: "23 * * * *"
 
 concurrency:
   # One pipeline at a time. Two concurrent runs would seed from the same parent
@@ -241,6 +241,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       inputs.publish == true &&
+      inputs.scope == 'full' &&
       vars.PMVL_SCHEDULE_PUBLISH_ENABLED == 'true' &&
       github.ref == 'refs/heads/main' &&
       needs.research.result == 'success' &&

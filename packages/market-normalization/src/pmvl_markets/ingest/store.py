@@ -595,12 +595,14 @@ def _timedelta_days(days: int):  # noqa: ANN202
     return timedelta(days=days)
 
 
-def latest_orderbook(session: Session, market_id: int) -> OrderbookSnapshot | None:
+def latest_orderbook(
+    session: Session, market_id: int, *, provenances: Sequence[str] | None = None
+) -> OrderbookSnapshot | None:
+    stmt = select(OrderbookSnapshot).where(OrderbookSnapshot.market_id == market_id)
+    if provenances is not None:
+        stmt = stmt.where(OrderbookSnapshot.provenance.in_(provenances))
     return session.scalar(
-        select(OrderbookSnapshot)
-        .where(OrderbookSnapshot.market_id == market_id)
-        .order_by(OrderbookSnapshot.observed_at.desc())
-        .limit(1)
+        stmt.order_by(OrderbookSnapshot.observed_at.desc(), OrderbookSnapshot.id.desc()).limit(1)
     )
 
 

@@ -25,7 +25,7 @@ from pmvl_shared.schemas import (
     OrderBook,
     SizedQuote,
 )
-from pmvl_shared.timeutil import years_until
+from pmvl_shared.timeutil import ensure_utc, years_until
 
 from .fees import fee_per_contract, fee_rounding_cost
 from .orderbook import executable_quote, slippage_estimate
@@ -35,7 +35,8 @@ STANDARD_SIZES = (Decimal("10"), Decimal("50"), Decimal("100"))
 
 
 def capital_cost_per_contract(
-    price: Decimal, resolution_time: datetime | None, *, annual_rate: Decimal | None = None
+    price: Decimal, resolution_time: datetime | None, *, annual_rate: Decimal | None = None,
+    valuation_at: datetime | None = None,
 ) -> Decimal:
     """Opportunity cost of capital locked until resolution.
 
@@ -44,7 +45,7 @@ def capital_cost_per_contract(
     """
     settings = get_settings()
     rate = annual_rate if annual_rate is not None else settings.capital_cost_annual_rate
-    years = D(str(years_until(resolution_time)))
+    years = D(str(years_until(resolution_time, now=ensure_utc(valuation_at))))
     if years <= 0 or rate <= 0:
         return ZERO
     return quantize_usd(price * rate * years)
@@ -75,6 +76,7 @@ def build_cost_breakdown(
     quote: ExecutionQuote | None = None,
     execution_risk_penalty: Decimal = ZERO,
     include_transfer_cost: bool = True,
+    valuation_at: datetime | None = None,
 ) -> CostBreakdown | None:
     """Full per-contract cost of entering ``contracts`` of ``side``.
 
@@ -117,7 +119,7 @@ def build_cost_breakdown(
             if include_transfer_cost
             else ZERO
         ),
-        capital_cost=capital_cost_per_contract(entry, market.expected_resolution_time),
+        capital_cost=capital_cost_per_contract(entry, market.expected_resolution_time, valuation_at=valuation_at),
         execution_risk_penalty=quantize_usd(execution_risk_penalty),
     )
 
