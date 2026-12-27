@@ -20,6 +20,8 @@ describe("FunnelTracker", () => {
         <FunnelTracker />
         <a
           href="/downloads/beta.zip"
+          // Keep the document click listener active without navigating jsdom.
+          onClick={(event) => event.preventDefault()}
           data-pmvl-funnel="extension_install_intent"
           data-pmvl-placement="beta_zip"
         >

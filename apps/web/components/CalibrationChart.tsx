@@ -1,15 +1,11 @@
 "use client";
 
 import {
-  CartesianGrid, Legend, Line, ResponsiveContainer, ComposedChart, Tooltip, XAxis, YAxis, } from "recharts";
+  CartesianGrid, Legend, Line, ResponsiveContainer, ComposedChart, Tooltip, XAxis, YAxis,
+} from "recharts";
+import type { CalibrationBin } from "@/lib/api";
 
-export interface CalibrationBin {
-  bin_lower: number;
-  bin_upper: number;
-  n: number;
-  mean_predicted: number;
-  observed_frequency: number;
-}
+export type { CalibrationBin } from "@/lib/api";
 
 /**
  * Reliability diagram. The diagonal is perfect calibration; points below it mean the
@@ -55,11 +51,14 @@ export function CalibrationChart({
           <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} tickFormatter={(v) => `${v}%`} />
           <Tooltip
             contentStyle={{ fontSize: 12, borderRadius: 6 }}
-            formatter={(value: number | string, name: string, item: any) =>
-              name === "Observed frequency"
-                ? [`${value}% (n=${item?.payload?.n ?? "?"})`, name]
-                : [`${value}%`, name]
-            }
+            formatter={(value, name, item) => {
+              if (value == null) return "—";
+              if (name !== "Observed frequency") return `${value}%`;
+              const row: unknown = item.payload;
+              const n = row && typeof row === "object" && "n" in row && typeof row.n === "number"
+                ? row.n : "?";
+              return `${value}% (n=${n})`;
+            }}
           />
           <Legend wrapperStyle={{ fontSize: 12 }} />
           <Line type="linear" dataKey="perfect" name="Perfect calibration" stroke="#94a3b8" strokeDasharray="5 4" dot={false} />

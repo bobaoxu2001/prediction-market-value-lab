@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { apiGet, qs, type DataMode } from "@/lib/api";
+import { apiGet, qs, type BookLevel, type DataMode, type MarketDetail } from "@/lib/api";
 import { humanizeSeconds, ageRelativeToSnapshot, cents, compactUsd, displayTitle, localTime, pct, prob, relativeToSnapshot, signedCents } from "@/lib/format";
 import { withResearchMode } from "@/lib/research-mode";
 import { safeExternalUrl } from "@/lib/safe-url";
@@ -7,23 +7,6 @@ import { ApiDown, DemoBanner, EmptyState, Metric, PageHeader, PlatformChip, Side
 import { PriceChart } from "@/components/PriceChart";
 
 export const dynamic = "force-dynamic";
-
-interface Detail {
-  market: Record<string, any>;
-  rule: Record<string, any> | null;
-  orderbook: Record<string, any>;
-  price_history: Array<{
-    observed_at: string;
-    yes_bid: string | null;
-    yes_ask: string | null;
-    mid: string | null;
-  }>;
-  predictions: Array<Record<string, any>>;
-  evidence: Array<Record<string, any>>;
-  cross_platform_matches: Array<Record<string, any>>;
-  recommendations: Array<Record<string, any>>;
-  settlement: Record<string, any> | null;
-}
 
 export default async function MarketDetailPage({
   params,
@@ -36,7 +19,7 @@ export default async function MarketDetailPage({
   const { mode: rawMode } = await searchParams;
   const mode: DataMode = rawMode === "demo" ? "demo" : "live";
 
-  const res = await apiGet<Detail>(`/markets/${id}${qs({ mode })}`);
+  const res = await apiGet<MarketDetail>(`/markets/${id}${qs({ mode })}`);
   // Anchor relative times to the capture instant. On a frozen deployment now()
   // advances while the data does not, so a market with hours left at capture drifts
   // into "resolved 12h ago" while still listed as upcoming.
@@ -201,7 +184,7 @@ export default async function MarketDetailPage({
                       <tr><th>Component</th><th>Probability</th><th>Weight</th><th>Confidence</th><th>Detail</th></tr>
                     </thead>
                     <tbody className="divide-y divide-line-subtle">
-                      {latest.components.map((c: any, i: number) => (
+                      {latest.components.map((c, i) => (
                         <tr key={i} className={Number(c.weight) > 0 ? "" : "opacity-50"}>
                           <td>{c.name}</td>
                           <td className="num">{c.probability ? prob(c.probability) : "no opinion"}</td>
@@ -297,7 +280,7 @@ export default async function MarketDetailPage({
                 <tr><th>Counterpart</th><th>Venue</th><th>YES ask</th><th>Rules</th><th>Confidence</th><th>Polarity</th><th>Differences</th></tr>
               </thead>
               <tbody className="divide-y divide-line-subtle">
-                {d.cross_platform_matches.map((mt: any, i: number) => (
+                {d.cross_platform_matches.map((mt, i) => (
                   <tr key={i}>
                     <td className="max-w-xs truncate">
                       <Link
@@ -336,7 +319,7 @@ export default async function MarketDetailPage({
         <h2 className="t-section-title mb-3">Evidence timeline</h2>
         {d.evidence?.length ? (
           <ul className="space-y-3">
-            {d.evidence.map((e: any, i: number) => (
+            {d.evidence.map((e, i) => (
               <li key={i} className="border-l-2 border-line pl-3 dark:border-neutral-700">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className={`chip ${e.stance === "supports_yes" ? "bg-edge/15 text-edge" : e.stance === "supports_no" ? "bg-risk/15 text-risk" : "bg-neutral-100 text-neutral-600 dark:bg-neutral-800"}`}>
@@ -382,7 +365,7 @@ export default async function MarketDetailPage({
                 <tr><th>Published</th><th>Horizon</th><th>Rank</th><th>Side</th><th>Entry</th><th>Current</th><th>Net EV then</th><th>State</th><th>Result</th><th>Realised</th></tr>
               </thead>
               <tbody className="divide-y divide-line-subtle">
-                {d.recommendations.map((r: any, i: number) => (
+                {d.recommendations.map((r, i) => (
                   <tr key={i}>
                     <td>{localTime(r.created_at)}</td>
                     <td>{r.horizon}</td>
@@ -487,7 +470,7 @@ function ProbabilityTriad({
   );
 }
 
-function BookSide({ title, levels }: { title: string; levels: Array<{ price: string; size: string }> }) {
+function BookSide({ title, levels }: { title: string; levels?: BookLevel[] }) {
   return (
     <div>
       <div className="metric-label mb-1">{title}</div>

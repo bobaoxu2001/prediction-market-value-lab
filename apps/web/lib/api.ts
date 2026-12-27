@@ -158,6 +158,140 @@ export interface MarketRow {
   total_displayed_depth_usd?: string | null;
 }
 
+export interface BookLevel {
+  price: string;
+  size: string;
+}
+
+export interface MarketDetail {
+  market: MarketRow & {
+    description: string;
+    settlement_source: string;
+    settlement_rules_raw: string;
+    settlement_rules_normalized: string;
+    resolution_hash: string;
+    open_time: string | null;
+    actual_settlement_time: string | null;
+    min_order_size: string;
+    fee_type: string;
+  };
+  rule: {
+    comparator: string;
+    threshold_value: string | null;
+    threshold_semantics: string;
+    cutoff_time: string | null;
+  } | null;
+  // The API returns an empty object until a book has been captured.
+  orderbook: {
+    observed_at?: string;
+    yes_asks?: BookLevel[];
+    no_asks?: BookLevel[];
+  };
+  price_history: Array<{
+    observed_at: string;
+    yes_bid: string | null;
+    yes_ask: string | null;
+    mid: string | null;
+  }>;
+  predictions: Array<{
+    created_at: string;
+    fair_probability_mean: string;
+    fair_probability_low: string;
+    fair_probability_high: string;
+    model_confidence: string;
+    market_implied_probability: string | null;
+    has_independent_prior: boolean;
+    evidence_quality: string;
+    data_freshness_seconds: number | null;
+    model_version: string;
+    explanation: string;
+    components: Array<{
+      name: string;
+      probability: string | null;
+      // Seeded demo rows include just the name and probability.
+      weight?: string;
+      confidence?: string;
+      detail?: string;
+    }>;
+  }>;
+  evidence: Array<{
+    source_name: string;
+    source_url: string;
+    title: string;
+    summary: string;
+    stance: string;
+    published_at: string | null;
+    is_novel: boolean;
+  }>;
+  cross_platform_matches: Array<{
+    other_market_id: number;
+    other_platform: string | null;
+    other_title: string | null;
+    other_best_yes_ask: string | null;
+    match_confidence: string;
+    rule_compatibility: string;
+    polarity_inverted: boolean;
+    mismatch_reasons: string[];
+  }>;
+  recommendations: Array<Pick<Opportunity,
+    | "created_at" | "horizon" | "rank" | "side" | "entry_price" | "current_price"
+    | "state" | "settlement_result" | "realized_profit_per_contract"
+  > & { net_ev_per_contract: string }>;
+  settlement: {
+    result: string;
+    yes_payout: string;
+    settled_at: string | null;
+    disputed: boolean;
+  } | null;
+}
+
+export interface Methodology {
+  model_version: string;
+  executable_price: {
+    rule: string;
+    yes_side: string;
+    no_side: string;
+    kalshi_note: string;
+    polymarket_note: string;
+  };
+  fees: {
+    kalshi_taker: string;
+    kalshi_maker: string;
+    polymarket_taker: string;
+    polymarket_maker: string;
+    note: string;
+  };
+  cost_stack: string[];
+  value: {
+    gross_expected_profit_per_contract: string;
+    net_ev_per_contract: string;
+    conservative_net_ev: string;
+    admission_rule: string;
+    no_side_bound: string;
+    ranking: string;
+  };
+  probability: {
+    combination: string;
+    independence_rule: string;
+    independent_components: string[];
+    non_independent_components: string[];
+    unmodelled_categories: string;
+    interval: string;
+  };
+  arbitrage: {
+    executable_definition: string[];
+    other_labels: string;
+    multi_outcome_guard: string;
+    logical_constraints: string;
+  };
+  backtest: {
+    look_ahead_prevention: string;
+    data_quality: string;
+    benchmark: string;
+  };
+  limitations: string[];
+}
+
 /* --------------------------------------------------------------- cost truth -- */
 
 /**

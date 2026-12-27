@@ -1,10 +1,10 @@
-import { apiGet } from "@/lib/api";
+import { apiGet, type Methodology } from "@/lib/api";
 import { ApiDown, PageHeader } from "@/components/ui";
 
 export const dynamic = "force-dynamic";
 
 export default async function MethodologyPage() {
-  const res = await apiGet<any>("/methodology");
+  const res = await apiGet<Methodology>("/methodology");
   if (!res) return <ApiDown />;
   const m = res.data;
 
@@ -39,7 +39,7 @@ export default async function MethodologyPage() {
           separated from configured assumptions:
         </p>
         <ol className="list-decimal space-y-1 pl-5">
-          {m.cost_stack.map((c: string, i: number) => <li key={i}>{c}</li>)}
+          {m.cost_stack.map((c, i) => <li key={i}>{c}</li>)}
         </ol>
       </Section>
 
@@ -60,11 +60,11 @@ export default async function MethodologyPage() {
         </div>
         <p className="font-medium">Components independent of the target market:</p>
         <ul className="mb-3 list-disc space-y-1 pl-5">
-          {m.probability.independent_components.map((c: string, i: number) => <li key={i}>{c}</li>)}
+          {m.probability.independent_components.map((c, i) => <li key={i}>{c}</li>)}
         </ul>
         <p className="font-medium">Components that are NOT independent:</p>
         <ul className="mb-3 list-disc space-y-1 pl-5">
-          {m.probability.non_independent_components.map((c: string, i: number) => <li key={i}>{c}</li>)}
+          {m.probability.non_independent_components.map((c, i) => <li key={i}>{c}</li>)}
         </ul>
         <p className="mb-2"><strong>Unmodelled categories.</strong> {m.probability.unmodelled_categories}</p>
         <p><strong>Interval.</strong> {m.probability.interval}</p>
@@ -75,7 +75,7 @@ export default async function MethodologyPage() {
           &quot;Executable&quot; is claimed only when every one of these holds:
         </p>
         <ul className="mb-3 list-disc space-y-1 pl-5">
-          {m.arbitrage.executable_definition.map((c: string, i: number) => <li key={i}>{c}</li>)}
+          {m.arbitrage.executable_definition.map((c, i) => <li key={i}>{c}</li>)}
         </ul>
         <p className="mb-2">{m.arbitrage.other_labels}</p>
         <p className="mb-2"><strong>Multi-outcome guard.</strong> {m.arbitrage.multi_outcome_guard}</p>
@@ -90,7 +90,7 @@ export default async function MethodologyPage() {
 
       <Section title="Known limitations">
         <ul className="list-disc space-y-1 pl-5">
-          {m.limitations.map((c: string, i: number) => <li key={i}>{c}</li>)}
+          {m.limitations.map((c, i) => <li key={i}>{c}</li>)}
         </ul>
       </Section>
 

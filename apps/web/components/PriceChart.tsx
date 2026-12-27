@@ -3,13 +3,8 @@
 import {
   CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
+import type { MarketDetail } from "@/lib/api";
 
-interface HistoryPoint {
-  observed_at: string;
-  yes_bid: string | null;
-  yes_ask: string | null;
-  mid: string | null;
-}
 interface PredictionPoint {
   t: string;
   mean: string;
@@ -28,7 +23,7 @@ export function PriceChart({
   history,
   predictions,
 }: {
-  history: HistoryPoint[];
+  history: MarketDetail["price_history"];
   predictions: PredictionPoint[];
 }) {
   const byTime = new Map<number, Record<string, number | null>>();
@@ -78,9 +73,9 @@ export function PriceChart({
           <Tooltip
             contentStyle={{ fontSize: 12, borderRadius: 6 }}
             labelFormatter={(v) => new Date(Number(v)).toLocaleString()}
-            formatter={(value: number | string, name: string) => [
-              typeof value === "number" ? `${value.toFixed(1)}%` : value, name,
-            ]}
+            formatter={(value) =>
+              typeof value === "number" ? `${value.toFixed(1)}%` : value ?? "—"
+            }
           />
           <Legend wrapperStyle={{ fontSize: 12 }} />
           <Line type="monotone" dataKey="ask" name="YES ask" stroke="#2563eb" dot={false} connectNulls strokeWidth={1.5} />

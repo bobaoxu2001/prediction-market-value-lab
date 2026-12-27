@@ -76,9 +76,9 @@ jobs:
       # Actions artefact.
       artifact_name: pmvl-candidate-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -205,7 +205,7 @@ jobs:
         # Only a validated candidate is uploaded. An artefact that failed
         # validation must not exist for a later job to find.
         if: steps.summarise.outputs.publication_eligible == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pmvl-candidate-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: |
@@ -219,7 +219,7 @@ jobs:
       - name: Upload run report only
         # A failed or blocked run still leaves its report for diagnosis.
         if: always() && steps.summarise.outputs.publication_eligible != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pmvl-run-report-${{ github.run_id }}
           path: run-report.json
@@ -247,13 +247,13 @@ jobs:
       needs.research.result == 'success' &&
       needs.research.outputs.publication_eligible == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The exact commit the research job computed against. Checking out a
           # moved main would publish a candidate built from different code.
           ref: ${{ needs.research.outputs.source_commit_sha }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: pip
@@ -264,7 +264,7 @@ jobs:
           pip install -e packages/shared -e packages/market-normalization -e services/api
 
       - name: Download the exact candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Named for this run. Never "the latest artifact": that would let a
           # concurrent or older run's candidate be published under this run's
