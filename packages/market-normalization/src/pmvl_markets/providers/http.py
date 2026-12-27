@@ -8,7 +8,10 @@ is worse than no scan, so every request goes through this layer.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
+from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -85,13 +88,19 @@ class RateLimiter:
     """Simple async token bucket, sized per provider tier."""
 
     def __init__(self, rate_per_second: float, burst: int | None = None) -> None:
-        self.rate = max(rate_per_second, 0.1)
+        if not math.isfinite(rate_per_second) or rate_per_second <= 0:
+            raise ValueError("rate_per_second must be positive and finite")
+        if burst is not None and (type(burst) is not int or burst < 1):
+            raise ValueError("burst must be a positive integer")
+        self.rate = rate_per_second
         self.capacity = burst if burst is not None else max(int(self.rate * 2), 1)
         self._tokens = float(self.capacity)
         self._updated = time.monotonic()
         self._lock = asyncio.Lock()
 
     async def acquire(self, cost: float = 1.0) -> None:
+        if not 0 < cost <= self.capacity:
+            raise ValueError("cost must be positive and fit within the token bucket")
         async with self._lock:
             while True:
                 now = time.monotonic()
@@ -103,6 +112,37 @@ class RateLimiter:
                     self._tokens -= cost
                     return
                 await asyncio.sleep((cost - self._tokens) / self.rate)
+
+
+class _ResponseCache:
+    """Per-event-loop bounded JSON cache. Callers own their returned values."""
+
+    def __init__(self, ttl: float, capacity: int) -> None:
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("cache_max_entries must be a positive integer")
+        self.ttl = ttl
+        self.capacity = capacity
+        self._entries: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+
+    def get(self, key: str) -> Any:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        expires, value = entry
+        if time.monotonic() >= expires:
+            del self._entries[key]
+            return None
+        self._entries.move_to_end(key)
+        return deepcopy(value)
+
+    def put(self, key: str, value: Any) -> None:
+        # An allowed 404 or empty response cannot satisfy a later strict request.
+        if value is None:
+            return
+        self._entries[key] = (time.monotonic() + self.ttl, deepcopy(value))
+        self._entries.move_to_end(key)
+        if len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
 
 
 class HttpClient:
@@ -117,6 +157,8 @@ class HttpClient:
         headers: Mapping[str, str] | None = None,
         cache_ttl_seconds: float = 0.0,
         identify_self: bool = True,
+        cache_max_entries: int = 256,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         settings = get_settings()
         self.name = name
@@ -128,7 +170,7 @@ class HttpClient:
             name=name,
         )
         self._cache_ttl = cache_ttl_seconds
-        self._cache: dict[str, tuple[float, Any]] = {}
+        self._cache = _ResponseCache(cache_ttl_seconds, cache_max_entries)
         self._semaphore = asyncio.Semaphore(settings.http_max_concurrency)
         self._max_retries = settings.http_max_retries
         # `identify_self` exists for one host. NWS *requires* a self-identifying
@@ -149,6 +191,7 @@ class HttpClient:
             timeout=httpx.Timeout(settings.http_timeout_seconds),
             headers={**base_headers, **(headers or {})},
             follow_redirects=True,
+            transport=transport,
         )
         #: Request counters surfaced on /system for observability.
         self.stats = {"requests": 0, "errors": 0, "retries": 0, "cache_hits": 0}
@@ -186,9 +229,9 @@ class HttpClient:
         key = self._cache_key(path, params)
         if use_cache and self._cache_ttl > 0:
             hit = self._cache.get(key)
-            if hit and (time.monotonic() - hit[0]) < self._cache_ttl:
+            if hit is not None:
                 self.stats["cache_hits"] += 1
-                return hit[1]
+                return hit
 
         self._breaker.check()
         attempt_counter = {"n": 0}
@@ -242,7 +285,7 @@ class HttpClient:
 
         self._breaker.record_success()
         if use_cache and self._cache_ttl > 0:
-            self._cache[key] = (time.monotonic(), data)
+            self._cache.put(key, data)
         return data
 
 
