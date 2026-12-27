@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ThemeToggle } from "@/components/ThemeToggle";
 
 afterEach(() => {
+  // Disconnect the component's MutationObserver before resetting the document.
+  cleanup();
   document.documentElement.classList.remove("dark");
   localStorage.clear();
 });
@@ -26,7 +28,9 @@ describe("ThemeToggle", () => {
     render(<ThemeToggle />);
     const button = screen.getByRole("button", { name: "Switch to dark mode" });
 
-    fireEvent.click(button);
+    await act(async () => {
+      fireEvent.click(button);
+    });
 
     expect(document.documentElement.classList.contains("dark")).toBe(true);
     expect(localStorage.getItem("pmvl-theme")).toBe("dark");

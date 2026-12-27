@@ -79,7 +79,13 @@ vi.mock("next/navigation", () => ({
 }));
 
 vi.mock("next/image", () => ({
-  default: ({ src, alt, ...rest }: { src: string; alt: string }) =>
+  // Next consumes priority itself rather than forwarding it to the native image.
+  default: ({
+    src,
+    alt,
+    priority: _priority,
+    ...rest
+  }: { src: string; alt: string; priority?: boolean }) =>
     // eslint-disable-next-line @next/next/no-img-element
     <img src={src} alt={alt} {...rest} />,
 }));
