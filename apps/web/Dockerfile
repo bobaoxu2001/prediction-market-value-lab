@@ -4,7 +4,7 @@
 # variables into the client bundle), so it travels through a build arg; the
 # compose file passes the host-published API address, which is what a browser
 # on the host machine can actually reach.
-FROM node:22-alpine
+FROM node:24-alpine
 
 WORKDIR /app
 

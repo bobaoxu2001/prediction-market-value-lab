@@ -19,6 +19,7 @@ once; any single missing condition lets a scheduled or preview run publish.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +35,17 @@ def _load(name: str) -> dict:
     # PyYAML parses the `on:` key as the boolean True.
     document["triggers"] = document.get("on", document.get(True, {}))
     return document
+
+
+def _pinned_checkout(job: dict) -> dict:
+    """Require exactly one checkout per job, pinned to a full commit SHA."""
+    steps = [
+        step for step in job["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert len(steps) == 1, f"Expected one checkout, found {len(steps)}"
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", steps[0]["uses"])
+    return steps[0]
 
 
 def _publication_guard_code(pipeline: dict) -> str:
@@ -141,7 +153,7 @@ def test_full_rehearsal_only_uploads_a_report_from_opted_in_branches() -> None:
     assert workflow["permissions"] == {"contents": "read"}
     job, = workflow["jobs"].values()
     assert "permissions" not in job
-    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    checkout = _pinned_checkout(job)
     assert checkout["with"]["persist-credentials"] is False
     commands = "\n".join(s.get("run", "") for s in job["steps"])
     assert "--rehearse-full" in commands
@@ -360,7 +372,8 @@ class TestCandidateHandover:
     def test_publish_checks_out_the_research_commit(self, pipeline: dict) -> None:
         """Checking out a moved main would publish a candidate built from
         different code."""
-        checkout = pipeline["jobs"]["publish"]["steps"][0]
+        checkout = _pinned_checkout(pipeline["jobs"]["publish"])
+        assert checkout is pipeline["jobs"]["publish"]["steps"][0]
         assert checkout["with"]["ref"] == "${{ needs.research.outputs.source_commit_sha }}"
 
     def test_research_exposes_every_handover_output(self, pipeline: dict) -> None:
@@ -860,17 +873,9 @@ class TestPublicationCommitsAreVerified:
         call = ci["triggers"]["workflow_call"]["inputs"]["commit_sha"]
         assert call["required"] is True
         assert call["type"] == "string"
-        checkouts = [
-            step
-            for job in ci["jobs"].values()
-            for step in job["steps"]
-            if step.get("uses") == "actions/checkout@v4"
-        ]
-        assert len(checkouts) == len(ci["jobs"])
-        assert all(
-            step["with"]["ref"] == "${{ inputs.commit_sha || github.sha }}"
-            for step in checkouts
-        )
+        for job in ci["jobs"].values():
+            checkout = _pinned_checkout(job)
+            assert checkout["with"]["ref"] == "${{ inputs.commit_sha || github.sha }}"
         pipeline_smoke = ci["jobs"]["pipeline-smoke"]
         run_step = next(
             step
@@ -920,11 +925,7 @@ class TestPostDeploySmokeWorkflow:
         call = smoke["triggers"]["workflow_call"]["inputs"]["commit_sha"]
         assert call["required"] is True
         assert call["type"] == "string"
-        checkout = next(
-            step
-            for step in smoke["jobs"]["smoke"]["steps"]
-            if step.get("uses") == "actions/checkout@v4"
-        )
+        checkout = _pinned_checkout(smoke["jobs"]["smoke"])
         assert checkout["with"]["ref"] == (
             "${{ inputs.commit_sha || github.sha }}"
         )
