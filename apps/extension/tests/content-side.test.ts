@@ -9,13 +9,13 @@
 
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 
 type SendMessage = (message: { type: string; url: string }) => Promise<unknown>;
 
 const PANEL_ID = "pmvl-cost-overlay";
 
-let sendMock: ReturnType<typeof vi.fn>;
+let sendMock: Mock<SendMessage>;
 let content: typeof import("../src/content");
 
 function makeVisible(root: ParentNode): void {
@@ -27,13 +27,12 @@ function makeVisible(root: ParentNode): void {
 beforeEach(async () => {
   vi.resetModules();
   document.body.innerHTML = "";
-  sendMock = vi.fn(async () => ({ ok: false, error: "unmocked" }));
+  sendMock = vi.fn<SendMessage>(async () => ({ ok: false, error: "unmocked" }));
   const chromeMock = {
     runtime: {
       id: "test-extension",
       getURL: (path: string) => "chrome-extension://test-extension/" + path,
-      sendMessage: ((message: { type: string; url: string }) =>
-        sendMock(message)) as SendMessage,
+      sendMessage: sendMock,
     },
   };
   vi.stubGlobal("chrome", chromeMock);
