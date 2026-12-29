@@ -30,7 +30,7 @@ from pmvl_markets.db_models import (
 )
 from pmvl_markets.probability.ensemble import MODEL_VERSION
 
-from ..deps import DataMode, DbDep, ModeDep, envelope
+from ..deps import DataMode, DbDep, ModeDep, SnapshotCache, envelope
 from ..pipeline_status import pipeline_status
 from ..snapshot_timing import QUOTE_SPREAD_NOTE, snapshot_timing
 
@@ -45,7 +45,7 @@ def health() -> dict[str, Any]:
     return {"status": "ok", "time": utcnow().isoformat().replace("+00:00", "Z")}
 
 
-@router.get("/system")
+@router.get("/system", dependencies=[SnapshotCache])
 def system(db: Session = DbDep, mode: DataMode = ModeDep) -> dict[str, Any]:
     settings = get_settings()
 

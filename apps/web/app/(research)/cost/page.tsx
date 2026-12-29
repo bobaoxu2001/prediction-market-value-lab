@@ -428,6 +428,7 @@ function CostRow({
     <tr>
       <th scope="row" className="cell-title col-sticky">
         <Link
+          prefetch={false}
           href={`/cost/${row.market.id}${qs({ size, mode })}`}
           className="hover:underline"
           title={displayTitle(row.market.title)}

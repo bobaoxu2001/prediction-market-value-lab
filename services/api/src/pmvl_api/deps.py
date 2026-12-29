@@ -7,7 +7,8 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Iterator
 
-from fastapi import Depends, Query
+from fastapi import Depends, Query, Response
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from pmvl_shared.config import Settings, get_settings
@@ -132,6 +133,36 @@ def envelope(data: Any, mode: DataMode, **extra: Any) -> dict[str, Any]:
     return payload
 
 
+def immutable_snapshot() -> str | None:
+    """Only a frozen SQLite URI can safely key a reusable response."""
+    settings = get_settings()
+    if not settings.snapshot_mode:
+        return None
+    db = make_url(settings.database_url)
+    if (
+        db.get_backend_name() == "sqlite"
+        and (db.database or "").startswith("file:")
+        and db.query.get("mode") == "ro"
+        and db.query.get("immutable") == "1"
+        and db.query.get("uri") == "true"
+    ):
+        return settings.database_url
+    return None
+
+
+def cache_public_snapshot(response: Response) -> None:
+    """Allow CDN reuse only on explicitly opted-in, time-independent routes.
+
+    Vercel keys by URL including the query (e.g. mode=demo), invalidates
+    on deployment, and strips this header before sending to browsers.
+    Vary by Origin even for requests without an Origin to isolate CORS.
+    """
+    if immutable_snapshot() is not None:
+        response.headers["Vercel-CDN-Cache-Control"] = "public, s-maxage=3600"
+        response.headers["Vary"] = "Origin"
+
+
+SnapshotCache = Depends(cache_public_snapshot)
 DbDep = Depends(get_db)
 ModeDep = Depends(data_mode)
 SettingsDep = Depends(settings_dep)

@@ -173,3 +173,57 @@ class TestBulkQuoteLoading:
         for m in markets:
             single = coherent_quote(clean_db, m, ("live",))
             assert bulk[m.id] == single
+
+
+@pytest.mark.parametrize("path", ["/cost", "/cost/by-category"])
+def test_cost_lists_batch_book_reads(clean_db, path: str) -> None:  # noqa: ANN001
+    from fastapi.testclient import TestClient
+
+    from pmvl_api.main import app
+
+    for i in range(30):
+        market = _market(clean_db, platform_market_id=f"COST-{i}")
+        market.accepting_orders = True
+        _book(clean_db, market)
+    clean_db.commit()
+
+    queries = []
+
+    def count(*args):  # noqa: ANN002, ANN202
+        queries.append(1)
+
+    engine = clean_db.get_bind()
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        result = TestClient(app).get(path)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+    assert result.status_code == 200
+    rows = result.json()["data"]
+    if path == "/cost":
+        assert len(rows) == 30 and all(row["depth_known"] for row in rows)
+    else:
+        assert sum(row["priced_from_orderbook"] for row in rows) == 30
+    assert len(queries) < 10
+
+
+def test_cdn_cache_is_limited_to_public_immutable_data(client, monkeypatch) -> None:  # noqa: ANN001
+    from pmvl_shared.config import get_settings
+
+    header = "Vercel-CDN-Cache-Control"
+    assert header not in client.get("/markets").headers
+    monkeypatch.setenv("PMVL_SNAPSHOT_MODE", "1")
+    settings = get_settings()
+    assert header not in client.get("/markets").headers
+
+    # Only change the settings inspected by the cache dependency. The engine
+    # remains bound to the isolated test fixture.
+    monkeypatch.setattr(settings, "database_url", "sqlite:///file:test.db?mode=ro&immutable=1&uri=true")
+    for path in ("/markets", "/markets?mode=demo", "/markets/categories", "/cost/by-category", "/system"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers[header] == "public, s-maxage=3600"
+        assert "Origin" in response.headers["vary"]
+    for path in ("/cost", "/health", "/markets/99999999", "/system/eligibility", "/cost/by-category?size=-1"):
+        assert header not in client.get(path).headers

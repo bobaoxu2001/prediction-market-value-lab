@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -267,19 +268,21 @@ class TestMatchVerification:
 
     def test_different_threshold_is_incompatible(self) -> None:
         candidate = self._pair(floor_strike=Decimal("80000"))
-        if candidate is None:
-            pytest.skip("blocking rejected the pair before verification, which is also correct")
+        assert candidate is not None
         result = verify_match(candidate)
         assert result.rule_compatibility == RuleCompatibility.INCOMPATIBLE
         assert any("threshold" in r for r in result.mismatch_reasons)
 
     def test_far_apart_cutoffs_are_incompatible(self) -> None:
-        candidate = self._pair(
-            expected_resolution_time=utcnow() + timedelta(days=12)
-        )
-        if candidate is None:
-            pytest.skip("blocking rejected the pair on time plausibility, which is correct")
-        result = verify_match(candidate)
+        candidate = self._pair()
+        assert candidate is not None
+        later = candidate.market_b.model_copy(update={
+            "expected_resolution_time": utcnow() + timedelta(days=12),
+        })
+        # Exercise both the cheap prefilter and the independent verifier in case
+        # a cutoff changes between pairing and verification.
+        assert generate_candidates([candidate.market_a], [later]) == []
+        result = verify_match(replace(candidate, market_b=later))
         assert result.rule_compatibility == RuleCompatibility.INCOMPATIBLE
 
     def test_different_settlement_source_downgrades(self) -> None:

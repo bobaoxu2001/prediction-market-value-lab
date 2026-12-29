@@ -31,7 +31,7 @@ from pmvl_markets.db_models import (
     Settlement,
 )
 
-from ..deps import DataMode, DbDep, ModeDep, apply_provenance, envelope
+from ..deps import DataMode, DbDep, ModeDep, SnapshotCache, apply_provenance, envelope
 from ..quotes import bulk_coherent_quotes, coherent_quote
 from ..snapshot_timing import horizon_reference_time
 
@@ -189,7 +189,7 @@ def _apply_market_filters(  # noqa: ANN001, ANN201
     return stmt
 
 
-@router.get("")
+@router.get("", dependencies=[SnapshotCache])
 def list_markets(
     q: str | None = Query(None, description="Substring search on title"),
     platform: str | None = Query(None),
@@ -285,7 +285,7 @@ def list_markets(
     )
 
 
-@router.get("/categories")
+@router.get("/categories", dependencies=[SnapshotCache])
 def categories(db: Session = DbDep, mode: DataMode = ModeDep) -> dict[str, Any]:
     stmt = apply_provenance(
         select(Market.category, func.count(Market.id)).group_by(Market.category),
@@ -321,7 +321,7 @@ def _counterpart_quote_fields(
     }
 
 
-@router.get("/{market_id}")
+@router.get("/{market_id}", dependencies=[SnapshotCache])
 def market_detail(
     market_id: int, db: Session = DbDep, mode: DataMode = ModeDep
 ) -> dict[str, Any]:

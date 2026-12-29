@@ -55,6 +55,8 @@ class Failure:
     COMMIT_MISMATCH = "commit mismatch"
     API_UNAVAILABLE = "API unavailable"
     WEB_UNAVAILABLE = "Web unavailable"
+    DISABLED = "deployment disabled"
+    UNEXPECTED_STATUS = "unexpected HTTP status"
     UNEXPECTED_404 = "unexpected 404"
     UNEXPECTED_5XX = "unexpected 5xx"
     INVALID_JSON = "invalid JSON"
@@ -126,15 +128,40 @@ def _get(url: str, timeout: int = 45, attempts: int = 4) -> tuple[int, str]:
     return status, body
 
 
-def _api_commit(base: str) -> tuple[str, dict[str, Any] | None]:
-    status, body = _get(f"{base}/system")
-    if status != 200:
-        return "", None
+def _http_failure(status: int, body: str) -> str:
+    if status == 402 and "DEPLOYMENT_DISABLED" in body.splitlines():
+        return Failure.DISABLED
+    if status == 404:
+        return Failure.UNEXPECTED_404
+    if 500 <= status < 600:
+        return Failure.UNEXPECTED_5XX
+    return Failure.UNEXPECTED_STATUS
+
+
+def _system_body(base: str, report: SmokeReport | None) -> str:
+    url = f"{base}/system"
+    status, body = _get(url)
+    if status == 200:
+        return body
+    # An explicit provider suspension cannot be fixed by polling a pending build.
+    # Keep the gate red, report each disabled target and avoid logging raw bodies.
+    if report is not None and _http_failure(status, body) == Failure.DISABLED:
+        report.routes.append({"url": url, "status": status, "json": None})
+        report.fail(Failure.DISABLED, f"{url} returned 402 DEPLOYMENT_DISABLED")
+    return ""
+
+
+def _api_commit(
+    base: str, report: SmokeReport | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    body = _system_body(base, report)
     try:
         data = json.loads(body)["data"]
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError, TypeError):
         return "", None
-    return str(data.get("deployment", {}).get("commit_sha") or ""), data
+    if not isinstance(data, dict) or not isinstance(data.get("deployment"), dict):
+        return "", None
+    return str(data["deployment"].get("commit_sha") or ""), data
 
 
 class _PageText(HTMLParser):
@@ -172,10 +199,10 @@ class _PageText(HTMLParser):
                 self.headings[-1] += data
 
 
-def _web_commit(base: str) -> str:
+def _web_commit(base: str, report: SmokeReport | None = None) -> str:
     """Read the explicitly labelled frontend build SHA from the system page."""
-    status, body = _get(f"{base}/system")
-    if status != 200:
+    body = _system_body(base, report)
+    if not body:
         return ""
     page = _PageText()
     page.feed(body)
@@ -191,9 +218,11 @@ def wait_for_commit(api: str, web: str, expected: str, report: SmokeReport, *, m
     deadline = time.monotonic() + minutes * 60
     short = expected[:12]
     while time.monotonic() < deadline:
-        api_sha, _ = _api_commit(api)
-        web_sha = _web_commit(web)
+        api_sha, _ = _api_commit(api, report)
+        web_sha = _web_commit(web, report)
         report.api_commit, report.web_commit = api_sha, web_sha
+        if report.errors:
+            return False
         if api_sha.startswith(short) and web_sha.startswith(short):
             return True
         print(f"  waiting: api={api_sha[:12] or '-'} web={web_sha[:12] or '-'} want={short}")
@@ -226,7 +255,7 @@ def _read_route(url: str, *, expect_json: bool, report: SmokeReport) -> Any:
         report.fail(Failure.API_UNAVAILABLE if expect_json else Failure.WEB_UNAVAILABLE,
                     f"{url}: {body[:120]}")
     elif status != 200:
-        report.fail(Failure.UNEXPECTED_404 if status == 404 else Failure.UNEXPECTED_5XX,
+        report.fail(_http_failure(status, body),
                     f"{url} returned {status}")
     elif not expect_json:
         return body

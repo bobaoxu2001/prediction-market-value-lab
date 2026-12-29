@@ -12,8 +12,12 @@ published fee schedules, and places no orders.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from itertools import islice
+from threading import Lock
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -28,10 +32,11 @@ from pmvl_shared.timeutil import horizon_for
 
 from pmvl_markets.db_models import Market
 from pmvl_markets.ingest.runner import _market_from_row
-from pmvl_markets.ingest.store import latest_orderbook, orderbook_from_snapshot
+from pmvl_markets.ingest.store import latest_orderbook, orderbook_from_levels, orderbook_from_snapshot
 from pmvl_markets.pricing.cost_truth import DEFAULT_LADDER, analyse_cost
 
-from ..deps import DataMode, DbDep, ModeDep, apply_provenance, envelope
+from ..deps import DataMode, DbDep, ModeDep, SnapshotCache, apply_provenance, envelope, immutable_snapshot
+from ..quotes import bulk_latest_books
 from ..snapshot_timing import horizon_reference_time
 
 router = APIRouter(prefix="/cost", tags=["cost"])
@@ -69,6 +74,8 @@ def _parse_size(raw: str | None) -> Decimal | None:
         # `from None`: the Decimal parse error carries the raw input, and the
         # handler echoes exception text into the response body.
         raise HTTPException(400, "size must be a number") from None
+    if not size.is_finite():
+        raise HTTPException(400, "size must be finite")
     if size <= 0:
         raise HTTPException(400, "size must be greater than zero")
     if size > MAX_SIZE:
@@ -77,6 +84,10 @@ def _parse_size(raw: str | None) -> Decimal | None:
             f"size above {MAX_SIZE} is not priced: beyond observed depth the cost "
             "would be governed by orders that were never seen.",
         )
+    # The calculation uses a 28-digit decimal context. Reject sub-precision
+    # sizes before fixed-point formatting can expand a very small exponent.
+    if size.adjusted() < -28:
+        raise HTTPException(400, "size is below supported precision")
     return size
 
 
@@ -100,6 +111,27 @@ def _book_for_side(
         if book.best_ask(side) is not None:
             return book, snapshot.observed_at
     return None, row.quote_observed_at
+
+
+def _books_for_side(
+    db: Session, rows: Iterable[Market], side: Side, mode: DataMode
+) -> Iterator[tuple[Market, OrderBook | None, datetime | None]]:
+    """Use the same fallback as _book_for_side, with two queries per batch.
+
+    Limit the batch to bound memory for deep books and stay under SQLite's
+    parameter limit. Preserve the market order used by the ranking and sampler.
+    """
+    pending = iter(rows)
+    while batch := list(islice(pending, 128)):
+        snapshots, levels = bulk_latest_books(db, batch, mode.provenances, ask_side=side)
+        for row in batch:
+            snapshot = snapshots.get(row.id)
+            if snapshot is not None:
+                book = orderbook_from_levels(snapshot, row, levels.get(snapshot.id, []))
+                if book.best_ask(side) is not None:
+                    yield row, book, snapshot.observed_at
+                    continue
+            yield row, None, row.quote_observed_at
 
 
 #: Markets sampled per category for the sector comparison.
@@ -128,10 +160,11 @@ SECTOR_MIN_SAMPLE = 8
 #: Correctness first: a slow dev server is a cost worth paying, serving yesterday's
 #: numbers is not.
 #:
-#: Bounded by construction rather than by an eviction policy - the key space is
-#: (size x side x mode), and `size` is validated before it is ever used as a key,
-#: so an unbounded parameter cannot grow this without bound.
-_SECTOR_CACHE: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+#: Arbitrary fractional sizes yield unbounded distinct keys despite MAX_SIZE.
+#: Hold the lock only for metadata operations, never during SQL or pricing.
+SECTOR_CACHE_LIMIT = 64
+_SECTOR_LOCK = Lock()
+_SECTOR_CACHE: OrderedDict[tuple[str, str, str, str], list[dict[str, Any]]] = OrderedDict()
 
 #: How far down the volume-ranked universe the sampler will walk.
 #:
@@ -141,7 +174,7 @@ _SECTOR_CACHE: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
 SECTOR_SCAN_LIMIT = 4000
 
 
-@router.get("/by-category")
+@router.get("/by-category", dependencies=[SnapshotCache])
 def cost_by_category(
     size: str = Query("100", description="Order size the comparison is priced at."),
     side: Side = Query(Side.YES),
@@ -160,19 +193,19 @@ def cost_by_category(
     """
     requested = _parse_size(size) or Decimal("100")
 
-    # Keyed on the size's canonical form, not the raw string and not `str()` of
-    # the Decimal: Decimal keeps trailing zeros, so `str(D("100.0"))` is "100.0"
-    # and would occupy a second entry for the identical comparison. `normalize`
-    # collapses them, and `format(..., "f")` renders the result as "100" rather
-    # than Decimal's exponent form "1E+2".
-    cache_key = (
-        format(requested.normalize(), "f"),
-        side.value,
-        mode.value,
-    )
-    cacheable = get_settings().snapshot_mode
-    if cacheable and cache_key in _SECTOR_CACHE:
-        return _sector_envelope(_SECTOR_CACHE[cache_key], mode, requested, side)
+    snapshot = immutable_snapshot()
+    if snapshot is not None:
+        # Avoid Decimal.normalize() rounding distinct values to the same key.
+        key_size = format(requested, "f")
+        if "." in key_size:
+            key_size = key_size.rstrip("0").rstrip(".")
+        cache_key = (key_size, side.value, mode.value, snapshot)
+        with _SECTOR_LOCK:
+            cached = _SECTOR_CACHE.get(cache_key)
+            if cached is not None:
+                _SECTOR_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            return _sector_envelope(cached, mode, requested, side)
 
     stmt = select(Market).where(
         Market.status == "open",
@@ -186,14 +219,18 @@ def cost_by_category(
 
     per_category: dict[str, list[Decimal]] = {}
     with_book: dict[str, int] = {}
-    for row in db.scalars(stmt):
+    # Exclude full categories before loading levels for the next batch.
+    candidates = (
+        row for row in db.scalars(stmt)
+        if len(per_category.get(row.category or "other", [])) < SECTOR_SAMPLE_PER_CATEGORY
+    )
+    for row, book, observed_at in _books_for_side(db, candidates, side, mode):
         category = row.category or "other"
         bucket = per_category.setdefault(category, [])
         if len(bucket) >= SECTOR_SAMPLE_PER_CATEGORY:
             continue
 
         market = _market_from_row(row)
-        book, observed_at = _book_for_side(db, row, side, mode)
 
         summary_ask = row.best_yes_ask if side == Side.YES else row.best_no_ask
         truth = analyse_cost(
@@ -238,8 +275,12 @@ def cost_by_category(
         )
 
     rows.sort(key=lambda r: r["median_premium_ratio"], reverse=True)
-    if cacheable:
-        _SECTOR_CACHE[cache_key] = rows
+    if snapshot is not None:
+        with _SECTOR_LOCK:
+            _SECTOR_CACHE[cache_key] = rows
+            _SECTOR_CACHE.move_to_end(cache_key)
+            if len(_SECTOR_CACHE) > SECTOR_CACHE_LIMIT:
+                _SECTOR_CACHE.popitem(last=False)
     return _sector_envelope(rows, mode, requested, side)
 
 
@@ -437,9 +478,8 @@ def cost_index(
     rows = list(db.scalars(stmt))
     as_of = horizon_reference_time(db, mode)
     priced: list[dict[str, Any]] = []
-    for row in rows:
+    for row, book, observed_at in _books_for_side(db, rows, side, mode):
         market = _market_from_row(row)
-        book, observed_at = _book_for_side(db, row, side, mode)
         summary_ask = row.best_yes_ask if side == Side.YES else row.best_no_ask
         truth = analyse_cost(
             market,

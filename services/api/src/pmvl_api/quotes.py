@@ -29,6 +29,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from pmvl_shared.enums import Side
 from pmvl_shared.money import ONE, ZERO
 
 from pmvl_markets.db_models import Market, OrderbookLevel, OrderbookSnapshot
@@ -208,8 +209,29 @@ def bulk_coherent_quotes(
     single-market path. Markets without a usable book fall back to their venue
     summary exactly as before.
     """
+    by_market, levels_by_snapshot = bulk_latest_books(session, markets, provenances)
+    quotes: dict[int, CoherentQuote] = {}
+    for market in markets:
+        snapshot = by_market.get(market.id)
+        if snapshot is None:
+            quotes[market.id] = _summary_quote(market)
+        else:
+            quotes[market.id] = _quote_from_snapshot(
+                market, snapshot, levels_by_snapshot.get(snapshot.id, [])
+            )
+    return quotes
+
+
+def bulk_latest_books(
+    session: Session,
+    markets: list[Market],
+    provenances: tuple[str, ...] | None,
+    *,
+    ask_side: Side | None = None,
+) -> tuple[dict[int, OrderbookSnapshot], dict[int, list[OrderbookLevel]]]:
+    """Load a batch of latest snapshots by market and ordered levels by snapshot."""
     if not markets:
-        return {}
+        return {}, {}
     market_ids = [m.id for m in markets]
 
     latest = (
@@ -240,8 +262,7 @@ def bulk_coherent_quotes(
         )
 
     # Two snapshots captured in the same instant tie on the max; keep one per
-    # market deterministically (the newest id), matching the single-market
-    # path's arbitrary-but-stable "latest" semantics.
+    # market deterministically (the newest id), matching latest_orderbook.
     by_market: dict[int, OrderbookSnapshot] = {}
     for snapshot in session.scalars(snapshot_stmt):
         current = by_market.get(snapshot.market_id)
@@ -254,20 +275,16 @@ def bulk_coherent_quotes(
 
     levels_by_snapshot: dict[int, list[OrderbookLevel]] = {}
     if by_market:
-        for level in session.scalars(
+        levels = (
             select(OrderbookLevel)
             .where(OrderbookLevel.snapshot_id.in_([s.id for s in by_market.values()]))
             .order_by(OrderbookLevel.snapshot_id, OrderbookLevel.level_index)
-        ):
+        )
+        if ask_side is not None:
+            # Entry cost only consumes asks on the selected side. Filter AFTER
+            # snapshot selection so a missing ask never revives an older book.
+            levels = levels.where(OrderbookLevel.side == ask_side.value, OrderbookLevel.is_ask.is_(True))
+        for level in session.scalars(levels):
             levels_by_snapshot.setdefault(level.snapshot_id, []).append(level)
 
-    quotes: dict[int, CoherentQuote] = {}
-    for market in markets:
-        snapshot = by_market.get(market.id)
-        if snapshot is None:
-            quotes[market.id] = _summary_quote(market)
-        else:
-            quotes[market.id] = _quote_from_snapshot(
-                market, snapshot, levels_by_snapshot.get(snapshot.id, [])
-            )
-    return quotes
+    return by_market, levels_by_snapshot

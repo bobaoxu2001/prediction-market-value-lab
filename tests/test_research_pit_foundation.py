@@ -199,16 +199,21 @@ class TestContractBoundaries:
     def test_the_parser_agrees_with_the_venue_rule_text(self) -> None:
         """Conformance against real settlement wording, not our own restatement.
 
-        Reads the operational database when present. This is what caught the
+        Use the published snapshot on clean checkouts. This is what caught the
         strict/inclusive bug: the structured fields and the ticker both look
         inclusive, and only the prose says otherwise.
         """
         import sqlite3
 
-        db = Path("data/pmvl.db")
+        from pmvl_shared.snapshot_artifact import resolve_snapshot_path
+
+        data = Path(__file__).resolve().parents[1] / "data"
+        db = data / "pmvl.db"
         if not db.exists():
-            pytest.skip("operational database not present")
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            db = resolve_snapshot_path(
+                data / "pmvl-snapshot.manifest.json", data / "pmvl-snapshot.db"
+            )
+        con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
         rows = con.execute(
             "SELECT strike_type, floor_strike, cap_strike, settlement_rules_raw "
             "FROM markets WHERE series_ticker LIKE 'KXHIGH%' "

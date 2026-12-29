@@ -11,8 +11,9 @@ import { absoluteUrl, SITE_URL } from "@/lib/site";
  * deployment URL that was never meant to be public.
  */
 export default function robots(): MetadataRoute.Robots {
+  const environment = process.env.VERCEL_ENV;
   const isProductionSite =
-    process.env.VERCEL_ENV === "production" || SITE_URL.startsWith("http://localhost");
+    environment === "production" || (!environment && SITE_URL.startsWith("http://localhost"));
 
   if (!isProductionSite) {
     return { rules: [{ userAgent: "*", disallow: "/" }] };
@@ -23,10 +24,13 @@ export default function robots(): MetadataRoute.Robots {
       {
         userAgent: "*",
         allow: "/",
-        // Private surfaces and synthetic-data variants. `/api/` is listed
-        // because a crawler following a form action gains nothing and costs a
-        // Stripe API call.
-        disallow: ["/account", "/account/", "/api/", "/sign-in", "/sign-up", "/*?mode=demo"],
+        // Keep the canonical research pages discoverable. The thousands of
+        // snapshot-specific IDs and filter combinations are expensive to render
+        // and their meaning can change on the next publication.
+        disallow: [
+          "/account", "/account/", "/api/", "/sign-in", "/sign-up", "/*?mode=demo", "/*&mode=demo",
+          "/market/", "/cost/", "/cost?", "/markets?",
+        ],
       },
     ],
     sitemap: absoluteUrl("/sitemap.xml"),

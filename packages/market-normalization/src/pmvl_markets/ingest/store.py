@@ -610,13 +610,20 @@ def orderbook_from_snapshot(
     session: Session, snapshot: OrderbookSnapshot, market: Market
 ) -> OrderBook:
     """Rebuild an in-memory :class:`OrderBook` from persisted levels."""
-    from pmvl_shared.schemas import BookLevel
-
     levels = session.scalars(
         select(OrderbookLevel)
         .where(OrderbookLevel.snapshot_id == snapshot.id)
         .order_by(OrderbookLevel.level_index)
     ).all()
+
+    return orderbook_from_levels(snapshot, market, levels)
+
+
+def orderbook_from_levels(
+    snapshot: OrderbookSnapshot, market: Market, levels: Sequence[OrderbookLevel]
+) -> OrderBook:
+    """Rebuild a book from levels already loaded in level-index order."""
+    from pmvl_shared.schemas import BookLevel
 
     buckets: dict[tuple[str, bool], list[BookLevel]] = {}
     for lvl in levels:

@@ -230,13 +230,43 @@ class TestWebCommit:
 
 
 class TestCommitPolling:
+    def test_disabled_targets_fail_immediately_with_evidence(self, monkeypatch, tmp_path):
+        import postdeploy_smoke
+
+        _stub(monkeypatch, {"*": (402, "Payment required\n\nDEPLOYMENT_DISABLED\n\nrequest-id")})
+        monkeypatch.setattr(postdeploy_smoke.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+        output = tmp_path / "smoke.json"
+        result = postdeploy_smoke.main([
+            "--api", "https://api", "--web", "https://web",
+            "--commit", "abc123abc123ff", "--report", str(output),
+        ])
+        assert result == 1
+        report = json.loads(output.read_text())
+        assert [r["url"] for r in report["routes"]] == ["https://api/system", "https://web/system"]
+        assert [e["category"] for e in report["errors"]] == [Failure.DISABLED] * 2
+        assert "request-id" not in output.read_text()
+        assert not report["parity"]
+
+    @pytest.mark.parametrize("body", ["null", '{"data":null}', '{"data":{"deployment":true}}'])
+    def test_malformed_status_never_claims_a_commit(self, monkeypatch, body):
+        import postdeploy_smoke
+
+        _stub(monkeypatch, {"*": (200, body)})
+        assert postdeploy_smoke._api_commit("https://api") == ("", None)
+
+    def test_unrelated_402_is_not_a_provider_suspension(self, monkeypatch):
+        _stub(monkeypatch, {"*": (402, "payment required")})
+        report = SmokeReport(expected_commit="abc")
+        check_routes("https://api", ("/system",), expect_json=True, report=report)
+        assert report.errors[0]["category"] == Failure.UNEXPECTED_STATUS
+
     def test_it_fails_when_the_commit_never_arrives(self, monkeypatch) -> None:  # noqa: ANN001
         """A healthy OLD deployment answering while the new one silently failed to
         replace it is drift, not health."""
         import postdeploy_smoke
 
-        monkeypatch.setattr(postdeploy_smoke, "_api_commit", lambda base: ("old000000000", {}))
-        monkeypatch.setattr(postdeploy_smoke, "_web_commit", lambda base: "old000000000")
+        monkeypatch.setattr(postdeploy_smoke, "_api_commit", lambda base, report: ("old000000000", {}))
+        monkeypatch.setattr(postdeploy_smoke, "_web_commit", lambda base, report: "old000000000")
         monkeypatch.setattr(postdeploy_smoke.time, "sleep", lambda s: None)
 
         report = SmokeReport(expected_commit="new111111111")
@@ -253,8 +283,8 @@ class TestCommitPolling:
     def test_it_succeeds_when_both_serve_the_pushed_commit(self, monkeypatch) -> None:  # noqa: ANN001
         import postdeploy_smoke
 
-        monkeypatch.setattr(postdeploy_smoke, "_api_commit", lambda base: ("abc123abc123ff", {}))
-        monkeypatch.setattr(postdeploy_smoke, "_web_commit", lambda base: "abc123abc123")
+        monkeypatch.setattr(postdeploy_smoke, "_api_commit", lambda base, report: ("abc123abc123ff", {}))
+        monkeypatch.setattr(postdeploy_smoke, "_web_commit", lambda base, report: "abc123abc123")
 
         report = SmokeReport(expected_commit="abc123abc123ff")
         assert postdeploy_smoke.wait_for_commit("a", "w", "abc123abc123ff", report, minutes=1)

@@ -145,6 +145,7 @@ export default async function MarketsPage({
             {rows.map((m) => (
               <li key={m.id} className="min-w-0 px-3 py-3">
                 <Link
+                  prefetch={false}
                   href={withResearchMode(`/market/${m.id}`, mode)}
                   className="block min-w-0 break-words text-sm font-medium leading-snug text-ink hover:underline"
                 >
@@ -193,6 +194,7 @@ export default async function MarketsPage({
                         <>
                           Not exposed in index ·{" "}
                           <Link
+                            prefetch={false}
                             href={withResearchMode(`/market/${m.id}`, mode)}
                             className="underline hover:text-ink"
                           >
@@ -271,6 +273,7 @@ export default async function MarketsPage({
                         no way to recover it is worse than a two-line one. */}
                     <td className="col-sticky market-table-title">
                       <Link
+                        prefetch={false}
                         href={withResearchMode(`/market/${m.id}`, mode)}
                         className="hover:underline"
                       >
